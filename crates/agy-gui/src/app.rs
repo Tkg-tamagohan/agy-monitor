@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agy_core::analyzer::{ConversationAnalysis, StepSummary};
+use agy_core::analyzer::{ConversationAnalysis, StepSummary, detect_cache_hit_drops};
 use agy_core::models::format_model_short_label;
 use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle, MonitorSnapshot};
 use agy_core::paths::GeminiPaths;
@@ -28,6 +28,7 @@ enum MainTab {
 enum DetailTab {
     Steps,
     HeavyTools,
+    Subagents,
 }
 
 pub struct AgyMonitorApp {
@@ -587,7 +588,7 @@ impl AgyMonitorApp {
 
             ui.add_space(8.0);
             ui.separator();
-            self.render_bottom_details(ui, analysis, palette);
+            self.render_bottom_details(ui, snap, analysis, palette);
         });
     }
 
@@ -619,6 +620,34 @@ impl AgyMonitorApp {
                         .extend(),
                     );
                 });
+
+            if analysis.model.model_id.is_empty()
+                && let Some(raw_id) = analysis.model.raw_model_id
+            {
+                let badge_resp = egui::Frame::new()
+                    .fill(palette.bg_subtle)
+                    .stroke(egui::Stroke::new(1.0, palette.warn))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("未登録 ID: {raw_id}"))
+                                .small()
+                                .color(palette.warn)
+                                .strong(),
+                        );
+                    })
+                    .response;
+                let tooltip = match analysis.model.raw_model_slug.as_deref() {
+                    Some(raw_slug) if !raw_slug.is_empty() => format!(
+                        "DB から未登録のモデル数値 ID ({raw_id}) を検出しました。\n生 slug: {raw_slug}\nmodels.rs の lookup_model_id への登録候補です。"
+                    ),
+                    _ => format!(
+                        "DB から未登録のモデル数値 ID ({raw_id}) を検出しました。\nmodels.rs の lookup_model_id への登録候補です。"
+                    ),
+                };
+                badge_resp.on_hover_text(tooltip);
+            }
 
             ui.add_space(4.0);
 
@@ -718,11 +747,13 @@ impl AgyMonitorApp {
                         .color(palette.cache_line),
                 );
                 ui.add_space(10.0);
+                let elapsed = format_elapsed_since(analysis.last_step_at.as_deref(), Utc::now());
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} / {}",
+                        "{} / {} | 最終 {}",
                         format_tokens(analysis.cache.cached_tokens),
-                        format_tokens(analysis.cache.last_prompt_tokens)
+                        format_tokens(analysis.cache.last_prompt_tokens),
+                        elapsed
                     ))
                     .small()
                     .color(palette.text_muted),
@@ -999,6 +1030,7 @@ impl AgyMonitorApp {
     fn render_bottom_details(
         &mut self,
         ui: &mut egui::Ui,
+        snap: &MonitorSnapshot,
         analysis: &ConversationAnalysis,
         palette: &Palette,
     ) {
@@ -1012,6 +1044,11 @@ impl AgyMonitorApp {
                 &mut self.detail_tab,
                 DetailTab::HeavyTools,
                 format!("重いツール Top 15 ({})", analysis.total_tool_calls),
+            );
+            ui.selectable_value(
+                &mut self.detail_tab,
+                DetailTab::Subagents,
+                format!("サブエージェント ({})", analysis.spawned_subagents.len()),
             );
             if self.detail_tab == DetailTab::Steps {
                 ui.separator();
@@ -1041,6 +1078,7 @@ impl AgyMonitorApp {
                         egui::RichText::new("ステップ記録はありません").color(palette.text_muted),
                     );
                 } else {
+                    let cache_drops = detect_cache_hit_drops(&analysis.step_summaries);
                     egui::ScrollArea::both()
                         .id_salt("steps_table_scroll")
                         .auto_shrink([false, false])
@@ -1062,26 +1100,53 @@ impl AgyMonitorApp {
                                     ui.strong("概要");
                                     ui.end_row();
 
-                                    let rows: Box<dyn Iterator<Item = &StepSummary>> =
+                                    let rows: Box<dyn Iterator<Item = (usize, &StepSummary)>> =
                                         if self.steps_newest_first {
-                                            Box::new(analysis.step_summaries.iter().rev().take(200))
+                                            Box::new(
+                                                analysis
+                                                    .step_summaries
+                                                    .iter()
+                                                    .enumerate()
+                                                    .rev()
+                                                    .take(200),
+                                            )
                                         } else {
-                                            Box::new(analysis.step_summaries.iter().take(200))
+                                            Box::new(
+                                                analysis
+                                                    .step_summaries
+                                                    .iter()
+                                                    .enumerate()
+                                                    .take(200),
+                                            )
                                         };
 
-                                    for st in rows {
+                                    for (orig_idx, st) in rows {
+                                        let is_drop =
+                                            cache_drops.get(orig_idx).copied().unwrap_or(false);
                                         ui.monospace(st.step_index.to_string());
                                         ui.label(&st.step_type);
                                         ui.monospace(format_step_time(st.created_at.as_deref()));
                                         ui.monospace(format_tokens(st.prompt_tokens));
                                         ui.monospace(format_tokens(st.cached_tokens));
                                         ui.monospace(format_tokens(st.uncached_tokens));
-                                        let hit_text = if st.prompt_tokens > 0 {
-                                            format!("{:.1}%", st.cache_hit_percent())
+                                        if st.prompt_tokens > 0 {
+                                            let hit_text = format!("{:.1}%", st.cache_hit_percent());
+                                            if is_drop {
+                                                ui.label(
+                                                    egui::RichText::new(hit_text)
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(palette.warn),
+                                                )
+                                                .on_hover_text(
+                                                    "直前の計測ステップからキャッシュ率が 20 ポイント以上低下しました",
+                                                );
+                                            } else {
+                                                ui.monospace(hit_text);
+                                            }
                                         } else {
-                                            "-".to_string()
-                                        };
-                                        ui.monospace(hit_text);
+                                            ui.monospace("-");
+                                        }
                                         ui.monospace(format_tokens(st.output_tokens));
                                         if st.compacted {
                                             ui.label(
@@ -1138,6 +1203,72 @@ impl AgyMonitorApp {
                                             )
                                             .color(palette.text_muted),
                                         );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+            }
+            DetailTab::Subagents => {
+                if analysis.spawned_subagents.is_empty() {
+                    ui.label(
+                        egui::RichText::new("サブエージェント起動記録はありません")
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    egui::ScrollArea::both()
+                        .id_salt("subagents_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("subagents_table")
+                                .striped(true)
+                                .num_columns(5)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("種別");
+                                    ui.strong("ロール");
+                                    ui.strong("モデル");
+                                    ui.strong("起動ステップ");
+                                    ui.strong("子セッション ID");
+                                    ui.end_row();
+
+                                    for sa in &analysis.spawned_subagents {
+                                        ui.label(if sa.type_name.is_empty() {
+                                            "-"
+                                        } else {
+                                            &sa.type_name
+                                        });
+                                        ui.label(if sa.role.is_empty() { "-" } else { &sa.role });
+                                        ui.label(if sa.model.is_empty() { "-" } else { &sa.model });
+                                        ui.monospace(sa.step_index.to_string());
+                                        match sa.conversation_id.as_deref() {
+                                            Some(cid) if snap.index.by_id.contains_key(cid) => {
+                                                if ui
+                                                    .link(egui::RichText::new(cid).monospace())
+                                                    .on_hover_text("クリックして子セッションへ移動")
+                                                    .clicked()
+                                                {
+                                                    self.monitor.send(
+                                                        MonitorCommand::SelectConversation(Some(
+                                                            cid.to_string(),
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                            Some(cid) => {
+                                                ui.label(
+                                                    egui::RichText::new(cid)
+                                                        .monospace()
+                                                        .color(palette.text_muted),
+                                                );
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    egui::RichText::new("-")
+                                                        .color(palette.text_muted),
+                                                );
+                                            }
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -1347,6 +1478,32 @@ fn format_step_time(raw: Option<&str>) -> String {
     "-".to_string()
 }
 
+fn format_elapsed_since(raw_rfc3339: Option<&str>, now: DateTime<Utc>) -> String {
+    let Some(raw) = raw_rfc3339 else {
+        return "-".to_string();
+    };
+    let Ok(dt) = DateTime::parse_from_rfc3339(raw) else {
+        return "-".to_string();
+    };
+    let secs = now
+        .signed_duration_since(dt.with_timezone(&Utc))
+        .num_seconds();
+    if secs < 0 {
+        return "-".to_string();
+    }
+    if secs < 60 {
+        format!("{secs}秒前")
+    } else if secs < 3600 {
+        format!("{}分前", secs / 60)
+    } else if secs < 86_400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        format!("{hours}時間{mins}分前")
+    } else {
+        format!("{}日前", secs / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,6 +1584,8 @@ mod tests {
                 context_limit: 256_000,
                 model_max_tokens: 1_000_000,
                 limit_source: "antigravity-default".to_string(),
+                raw_model_id: None,
+                raw_model_slug: None,
             },
             context_limit: 256_000,
             used_tokens: 192_000,
@@ -2217,8 +2376,12 @@ mod tests {
                 "expected sidebar visible at viewport {viewport:?}"
             );
 
-            // Both detail tabs must fit within their clip rect (not pushed off the bottom)
-            for tab_label in ["ステップ明細 (60)", "重いツール Top 15 (1)"] {
+            // All 3 detail tabs must fit within their clip rect (not pushed off the bottom)
+            for tab_label in [
+                "ステップ明細 (60)",
+                "重いツール Top 15 (1)",
+                "サブエージェント (0)",
+            ] {
                 let (_, rect, clip) = texts
                     .iter()
                     .find(|(t, _, _)| t == tab_label)
@@ -2481,5 +2644,379 @@ mod tests {
         for title in ["Alpha Architecture", "Beta Subtask", "Gamma Deep Review"] {
             assert!(!sidebar_has(&none_texts, title));
         }
+    }
+
+    #[test]
+    fn gui_16_subagents_tab_renders_and_clicks_child_session() {
+        use agy_core::analyzer::SpawnedSubagent;
+
+        let existing_child_id = "22222222-3333-4444-5555-666666666666".to_string();
+        let missing_child_id = "99999999-8888-7777-6666-555555555555".to_string();
+
+        // Populate a real child session on disk so MonitorHandle accepts SelectConversation(Some(child_id))
+        let tmp = TempDir::new().unwrap();
+        let child_logs = tmp
+            .path()
+            .join("antigravity")
+            .join("brain")
+            .join(&existing_child_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&child_logs).unwrap();
+        std::fs::write(
+            child_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-02T10:00:00Z\",\"content\":\"subagent\"}\n",
+        )
+        .unwrap();
+
+        let paths = GeminiPaths::from_gemini_dir(tmp.path());
+        let mut config = MonitorConfig::new(paths);
+        config.poll_interval = Duration::from_secs(60);
+        let monitor = MonitorHandle::start(config);
+        let mut app = AgyMonitorApp {
+            monitor,
+            main_tab: MainTab::Realtime,
+            detail_tab: DetailTab::Steps,
+            steps_newest_first: true,
+            theme_mode: ThemeMode::Dark,
+            always_on_top: false,
+            compact_mode: false,
+            saved_normal_size: DEFAULT_NORMAL_SIZE,
+            project_filter: String::new(),
+            search_query: String::new(),
+            expanded_roots: HashSet::new(),
+            copied_until: None,
+            usage_view_state: UsageViewState::default(),
+            phase2_initialized: false,
+        };
+
+        let mut snap = sample_snapshot();
+        if let Some(sub_template) = snap.index.by_id.values().next().cloned() {
+            let mut child_sum = sub_template;
+            child_sum.conversation_id = existing_child_id.clone();
+            child_sum.display_title = "Child Subagent Session".to_string();
+            snap.index
+                .by_id
+                .insert(existing_child_id.clone(), child_sum);
+        }
+
+        if let Some(analysis) = snap.analysis.as_mut() {
+            analysis.spawned_subagents = vec![
+                SpawnedSubagent {
+                    type_name: "research".to_string(),
+                    role: "Codebase Researcher".to_string(),
+                    model: "gemini-4-neon-medium".to_string(),
+                    conversation_id: Some(existing_child_id.clone()),
+                    step_index: 4,
+                },
+                SpawnedSubagent {
+                    type_name: "browser".to_string(),
+                    role: "UI Verifier".to_string(),
+                    model: "flash".to_string(),
+                    conversation_id: Some(missing_child_id.clone()),
+                    step_index: 7,
+                },
+                SpawnedSubagent {
+                    type_name: "self".to_string(),
+                    role: "Helper".to_string(),
+                    model: String::new(),
+                    conversation_id: None,
+                    step_index: 9,
+                },
+            ];
+        }
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let viewport = egui::vec2(1280.0, 900.0);
+
+        let run_frame = |app: &mut AgyMonitorApp, s: &MonitorSnapshot, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, s);
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            texts
+        };
+
+        // Initial frames and click "サブエージェント (3)" tab
+        let _ = run_frame(&mut app, &snap, vec![]);
+        let texts = run_frame(&mut app, &snap, vec![]);
+        let tab_pos = texts
+            .iter()
+            .find(|(t, _, _)| t == "サブエージェント (3)")
+            .expect("サブエージェント (3) tab rendered")
+            .1
+            .center();
+        let _ = run_frame(
+            &mut app,
+            &snap,
+            vec![
+                egui::Event::PointerMoved(tab_pos),
+                egui::Event::PointerButton {
+                    pos: tab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: tab_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.detail_tab, DetailTab::Subagents);
+
+        let sub_texts = run_frame(&mut app, &snap, vec![]);
+        for expected in [
+            "種別",
+            "ロール",
+            "モデル",
+            "起動ステップ",
+            "子セッション ID",
+            "research",
+            "Codebase Researcher",
+            "gemini-4-neon-medium",
+            existing_child_id.as_str(),
+            missing_child_id.as_str(),
+        ] {
+            assert!(
+                sub_texts.iter().any(|(t, _, _)| t == expected),
+                "expected '{expected}' in Subagents tab"
+            );
+        }
+
+        // Click the existing child session ID link and verify MonitorCommand::SelectConversation(Some(child_id))
+        let link_pos = sub_texts
+            .iter()
+            .find(|(t, _, _)| t == &existing_child_id)
+            .expect("existing child session ID rendered")
+            .1
+            .center();
+        let _ = run_frame(
+            &mut app,
+            &snap,
+            vec![
+                egui::Event::PointerMoved(link_pos),
+                egui::Event::PointerButton {
+                    pos: link_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: link_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let cur = app.monitor.snapshot();
+            if cur.selected_id.as_deref() == Some(existing_child_id.as_str()) && !cur.follow_latest
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let after_click = app.monitor.snapshot();
+        assert_eq!(
+            after_click.selected_id.as_deref(),
+            Some(existing_child_id.as_str()),
+            "clicking existing child session ID must select it"
+        );
+        assert!(
+            !after_click.follow_latest,
+            "selecting child session must disable follow_latest"
+        );
+    }
+
+    #[test]
+    fn gui_17_unregistered_model_badge_elapsed_time_and_cache_drop_highlight() {
+        // 1. format_elapsed_since boundary checks
+        let now = DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(format_elapsed_since(None, now), "-");
+        assert_eq!(format_elapsed_since(Some("not-a-timestamp"), now), "-");
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T12:00:05Z"), now),
+            "-",
+            "future timestamp must return '-'"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T12:00:00Z"), now),
+            "0秒前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T11:59:01Z"), now),
+            "59秒前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T11:59:00Z"), now),
+            "1分前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T11:00:01Z"), now),
+            "59分前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T11:00:00Z"), now),
+            "1時間0分前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-02T09:57:00Z"), now),
+            "2時間3分前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-12-01T12:00:00Z"), now),
+            "1日前"
+        );
+        assert_eq!(
+            format_elapsed_since(Some("2026-11-30T11:00:00Z"), now),
+            "2日前"
+        );
+
+        // 2. Unregistered model badge & cache drop highlight rendering
+        let (_tmp, mut app) = make_test_app();
+        let mut snap = sample_snapshot();
+        if let Some(a) = snap.analysis.as_mut() {
+            a.model.model_id = String::new();
+            a.model.model_label = "Default model".to_string();
+            a.model.raw_model_id = Some(99999);
+            a.model.raw_model_slug = Some("MODEL_PLACEHOLDER_M999".to_string());
+            a.step_summaries = vec![
+                StepSummary {
+                    step_index: 1,
+                    step_type: "PLANNER".to_string(),
+                    source: "full".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-12-02T11:00:00Z".to_string()),
+                    prompt_tokens: 1000,
+                    uncached_tokens: 100,
+                    cached_tokens: 900, // 90.0%
+                    output_tokens: 10,
+                    est_tokens: 0,
+                    compacted: false,
+                    summary: "step-1-baseline".to_string(),
+                },
+                StepSummary {
+                    step_index: 2,
+                    step_type: "PLANNER".to_string(),
+                    source: "full".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-12-02T11:01:00Z".to_string()),
+                    prompt_tokens: 1000,
+                    uncached_tokens: 450,
+                    cached_tokens: 550, // 55.0% -> 35.0pt drop, compacted=false
+                    output_tokens: 10,
+                    est_tokens: 0,
+                    compacted: false,
+                    summary: "step-2-cache-drop".to_string(),
+                },
+            ];
+        }
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let viewport = egui::vec2(1280.0, 900.0);
+
+        let run_shapes = |app: &mut AgyMonitorApp, s: &MonitorSnapshot| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, s);
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.textures_delta.clear();
+            shapes
+        };
+
+        let _ = run_shapes(&mut app, &snap);
+        let shapes = run_shapes(&mut app, &snap);
+        let texts = collect_rendered_texts(&shapes);
+
+        // Unregistered model ID badge rendered unclipped
+        let badge = texts
+            .iter()
+            .find(|(t, _, _)| t == "未登録 ID: 99999")
+            .expect("unregistered model ID badge rendered");
+        assert!(
+            badge.1.left() >= badge.2.left() - 0.5 && badge.1.right() <= badge.2.right() + 0.5,
+            "unregistered model badge clipped: rect={:?}, clip={:?}",
+            badge.1,
+            badge.2
+        );
+
+        // Cache KPI card includes elapsed time label ("| 最終 ")
+        assert!(
+            texts.iter().any(|(t, _, _)| t.contains("| 最終 ")),
+            "expected elapsed time label in cache KPI card"
+        );
+
+        // Verify 55.0% (drop) is rendered with palette.warn while 90.0% (baseline) is not
+        fn find_text_color(
+            shapes: &[egui::epaint::ClippedShape],
+            target: &str,
+        ) -> Option<egui::Color32> {
+            fn walk(shape: &egui::Shape, target: &str) -> Option<egui::Color32> {
+                match shape {
+                    egui::Shape::Text(ts) => {
+                        if ts.galley.job.text == target {
+                            return ts
+                                .galley
+                                .job
+                                .sections
+                                .first()
+                                .map(|sec| sec.format.color)
+                                .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                                .or(Some(ts.fallback_color));
+                        }
+                        None
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, target))
+        }
+
+        assert_eq!(
+            find_text_color(&shapes, "55.0%"),
+            Some(palette.warn),
+            "cache drop step Hit% must be highlighted in palette.warn"
+        );
+        assert_ne!(
+            find_text_color(&shapes, "90.0%"),
+            Some(palette.warn),
+            "baseline step Hit% must not be highlighted in palette.warn"
+        );
+
+        // Registered model should NOT render the unregistered ID badge
+        let normal_snap = sample_snapshot();
+        let _ = run_shapes(&mut app, &normal_snap);
+        let normal_shapes = run_shapes(&mut app, &normal_snap);
+        let normal_texts = collect_rendered_texts(&normal_shapes);
+        assert!(
+            !normal_texts
+                .iter()
+                .any(|(t, _, _)| t.starts_with("未登録 ID:")),
+            "registered model must not show unregistered ID badge"
+        );
     }
 }

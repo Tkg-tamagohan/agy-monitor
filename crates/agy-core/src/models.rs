@@ -58,6 +58,9 @@ pub fn lookup_model_id(id: u64) -> Option<&'static str> {
         1526 => Some("gemini-4-hydrogen-medium"),
         1527 => Some("gemini-4-hydrogen-low"),
         1528 => Some("gemini-4-hydrogen-xhigh"),
+        1530 => Some("gemini-4-hydrogen-high"),
+        1533 => Some("gemini-4-neon-medium"),
+        1534 => Some("gemini-4-neon-low"),
         1667 => Some("gemini-pro-orchestrator"),
         1669 => Some("gemini-flash-worker-agy"),
         1681 => Some("gemini-pro-orchestrator-argon"),
@@ -72,6 +75,10 @@ pub struct ModelInfo {
     pub context_limit: u64,
     pub model_max_tokens: u64,
     pub limit_source: String,
+    #[serde(default)]
+    pub raw_model_id: Option<u64>,
+    #[serde(default)]
+    pub raw_model_slug: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +390,8 @@ pub fn resolve_model_context_limit(raw_model: &str, agy_max_token_limit: u64) ->
         } else {
             "antigravity-default".to_string()
         },
+        raw_model_id: None,
+        raw_model_slug: None,
     }
 }
 
@@ -401,13 +410,20 @@ fn matches_claude_4_or_4_2(s: &str) -> bool {
     false
 }
 
-pub fn extract_entry_model_slug(bytes: &[u8], is_step: bool) -> String {
+#[derive(Debug, Clone, Default)]
+struct ExtractedEntryModel {
+    slug: String,
+    raw_model_id: Option<u64>,
+    raw_model_slug: Option<String>,
+}
+
+fn extract_entry_model_info(bytes: &[u8], is_step: bool) -> ExtractedEntryModel {
     if bytes.is_empty() {
-        return String::new();
+        return ExtractedEntryModel::default();
     }
     let root = decode_fields(bytes);
     if !is_step && proto_bytes(&root, 1).is_none() {
-        return String::new();
+        return ExtractedEntryModel::default();
     }
     let data = if is_step {
         root
@@ -424,33 +440,69 @@ pub fn extract_entry_model_slug(bytes: &[u8], is_step: bool) -> String {
         .map(|b| proto_num(&decode_fields(b), 1))
         .unwrap_or(0);
 
-    let candidates: Vec<String> = [
+    let raw_candidates: Vec<String> = [
         proto_text(&model_msg, if is_step { 12 } else { 19 }),
         proto_text(&model_msg, if is_step { 8 } else { 21 }),
     ]
     .into_iter()
-    .map(|raw| normalize_model_slug(&raw))
+    .map(|raw| raw.trim().to_string())
     .filter(|s| !s.is_empty())
     .collect();
 
-    if let Some(concrete) = candidates.iter().find(|c| is_concrete_model_slug(c)) {
-        return concrete.clone();
-    }
+    let candidates: Vec<String> = raw_candidates
+        .iter()
+        .map(|raw| normalize_model_slug(raw))
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let model_id = {
         let id = proto_num(&model_msg, if is_step { 1 } else { 3 });
         if id > 0 { id } else { primary_usage_id }
     };
+    let raw_model_id = if model_id > 0 { Some(model_id) } else { None };
+    let raw_model_slug = raw_candidates.into_iter().next();
+
+    if let Some(concrete) = candidates.iter().find(|c| is_concrete_model_slug(c)) {
+        return ExtractedEntryModel {
+            slug: concrete.clone(),
+            raw_model_id,
+            raw_model_slug,
+        };
+    }
+
     if model_id > 0
         && let Some(mapped) = lookup_model_id(model_id)
     {
-        return mapped.to_string();
+        return ExtractedEntryModel {
+            slug: mapped.to_string(),
+            raw_model_id,
+            raw_model_slug,
+        };
     }
 
-    candidates
+    let fallback_slug = candidates
         .into_iter()
         .find(|n| !n.starts_with("model_") && !n.starts_with("model-"))
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    ExtractedEntryModel {
+        slug: fallback_slug,
+        raw_model_id,
+        raw_model_slug,
+    }
+}
+
+pub fn extract_entry_model_slug(bytes: &[u8], is_step: bool) -> String {
+    extract_entry_model_info(bytes, is_step).slug
+}
+
+#[derive(Debug, Default)]
+struct DbModelScan {
+    found_slugs: Vec<String>,
+    unregistered_model_id: Option<u64>,
+    raw_model_slug: Option<String>,
+    agy_max_token_limit: u64,
+    db_busy: bool,
 }
 
 fn read_db_model_slugs(
@@ -459,8 +511,10 @@ fn read_db_model_slugs(
     gen_limit: usize,
     read_executor: bool,
     retry_on_busy: bool,
-) -> (Vec<String>, u64, bool) {
+) -> DbModelScan {
     let mut found_slugs: Vec<String> = Vec::new();
+    let mut unregistered_model_id: Option<u64> = None;
+    let mut raw_model_slug: Option<String> = None;
     let mut agy_max_token_limit: u64 = 0;
     let mut db_busy = false;
 
@@ -471,6 +525,8 @@ fn read_db_model_slugs(
     if db_ready {
         let query_fn = |conn: &rusqlite::Connection| {
             found_slugs.clear();
+            unregistered_model_id = None;
+            raw_model_slug = None;
             agy_max_token_limit = 0;
 
             let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
@@ -487,9 +543,19 @@ fn read_db_model_slugs(
                 let mut rows = s_stmt.query([])?;
                 while let Some(row) = rows.next()? {
                     if let Ok(bytes) = row.get::<_, Vec<u8>>(0) {
-                        let slug = extract_entry_model_slug(&bytes, true);
-                        if !slug.is_empty() {
-                            found_slugs.push(slug);
+                        let extracted = extract_entry_model_info(&bytes, true);
+                        if !extracted.slug.is_empty() {
+                            found_slugs.push(extracted.slug);
+                        } else {
+                            if unregistered_model_id.is_none()
+                                && let Some(id) = extracted.raw_model_id
+                                && lookup_model_id(id).is_none()
+                            {
+                                unregistered_model_id = Some(id);
+                            }
+                            if raw_model_slug.is_none() && extracted.raw_model_slug.is_some() {
+                                raw_model_slug = extracted.raw_model_slug;
+                            }
                         }
                     }
                 }
@@ -502,9 +568,19 @@ fn read_db_model_slugs(
                 let mut rows = g_stmt.query([])?;
                 while let Some(row) = rows.next()? {
                     if let Ok(bytes) = row.get::<_, Vec<u8>>(0) {
-                        let slug = extract_entry_model_slug(&bytes, false);
-                        if !slug.is_empty() {
-                            found_slugs.push(slug);
+                        let extracted = extract_entry_model_info(&bytes, false);
+                        if !extracted.slug.is_empty() {
+                            found_slugs.push(extracted.slug);
+                        } else {
+                            if unregistered_model_id.is_none()
+                                && let Some(id) = extracted.raw_model_id
+                                && lookup_model_id(id).is_none()
+                            {
+                                unregistered_model_id = Some(id);
+                            }
+                            if raw_model_slug.is_none() && extracted.raw_model_slug.is_some() {
+                                raw_model_slug = extracted.raw_model_slug;
+                            }
                         }
                     }
                 }
@@ -543,7 +619,13 @@ fn read_db_model_slugs(
         }
     }
 
-    (found_slugs, agy_max_token_limit, db_busy)
+    DbModelScan {
+        found_slugs,
+        unregistered_model_id,
+        raw_model_slug,
+        agy_max_token_limit,
+        db_busy,
+    }
 }
 
 fn pick_selected_slug(found_slugs: &[String]) -> String {
@@ -564,12 +646,12 @@ pub fn detect_conversation_model_label_from_db(
     conv_id: &str,
 ) -> (Option<String>, bool) {
     let db_path = app_data.join("conversations").join(format!("{conv_id}.db"));
-    let (found_slugs, _, db_busy) = read_db_model_slugs(&db_path, 4, 3, false, false);
-    let selected_slug = pick_selected_slug(&found_slugs);
+    let scan = read_db_model_slugs(&db_path, 4, 3, false, false);
+    let selected_slug = pick_selected_slug(&scan.found_slugs);
     if selected_slug.is_empty() {
-        (None, db_busy)
+        (None, scan.db_busy)
     } else {
-        (Some(format_model_label(&selected_slug)), db_busy)
+        (Some(format_model_label(&selected_slug)), scan.db_busy)
     }
 }
 
@@ -583,9 +665,8 @@ pub fn detect_conversation_model(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| app_data.join("antigravity_state.pbtxt"));
 
-    let (found_slugs, agy_max_token_limit, db_busy) =
-        read_db_model_slugs(&db_path, 8, 5, true, true);
-    let mut selected_slug = pick_selected_slug(&found_slugs);
+    let scan = read_db_model_slugs(&db_path, 8, 5, true, true);
+    let mut selected_slug = pick_selected_slug(&scan.found_slugs);
     let model_from_db = !selected_slug.is_empty();
 
     if selected_slug.is_empty()
@@ -595,9 +676,15 @@ pub fn detect_conversation_model(
         selected_slug = map_placeholder_enum_to_slug(&enum_name);
     }
 
+    let mut info = resolve_model_context_limit(&selected_slug, scan.agy_max_token_limit);
+    if !model_from_db {
+        info.raw_model_id = scan.unregistered_model_id;
+        info.raw_model_slug = scan.raw_model_slug;
+    }
+
     ModelDetectionResult {
-        info: resolve_model_context_limit(&selected_slug, agy_max_token_limit),
-        db_busy,
+        info,
+        db_busy: scan.db_busy,
         model_from_db,
     }
 }
