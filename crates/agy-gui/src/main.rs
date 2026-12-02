@@ -11,23 +11,28 @@ use eframe::egui;
 
 use crate::app::{AgyMonitorApp, COMPACT_SIZE};
 use crate::config::{
-    MIN_NORMAL_SIZE, default_config_path, load_config_from_path, sanitize_window_pos,
-    sanitize_window_size,
+    MIN_NORMAL_SIZE, connected_monitor_work_areas, default_config_path, load_config_from_path,
+    sanitize_window_pos_for_monitors, sanitize_window_size,
 };
 
 fn build_viewport_builder(cfg: &config::AppConfig) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default().with_title("Antigravity Monitor");
-    if cfg.compact_mode {
+    let effective_size = if cfg.compact_mode {
         viewport = viewport
             .with_inner_size(COMPACT_SIZE)
             .with_min_inner_size(COMPACT_SIZE);
+        [COMPACT_SIZE.x, COMPACT_SIZE.y]
     } else {
         let size = sanitize_window_size(cfg.normal_window_size);
         viewport = viewport
             .with_inner_size(size)
             .with_min_inner_size(MIN_NORMAL_SIZE);
-    }
-    if let Some(pos) = sanitize_window_pos(cfg.normal_window_pos) {
+        size
+    };
+    let monitors = connected_monitor_work_areas();
+    if let Some(pos) =
+        sanitize_window_pos_for_monitors(cfg.normal_window_pos, effective_size, &monitors)
+    {
         viewport = viewport.with_position(pos);
     }
     if cfg.always_on_top {

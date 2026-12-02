@@ -13,7 +13,8 @@ use eframe::egui;
 use egui_plot::{Corner, HLine, Legend, Line, Plot, PlotPoints, Points, VLine};
 
 use crate::config::{
-    AlertConfig, AppConfig, ConfigLoadResult, MIN_NORMAL_SIZE, sanitize_poll_interval_secs,
+    AlertConfig, AppConfig, ConfigLoadResult, MAX_DANGER_PERCENT, MAX_WARN_PERCENT,
+    MIN_DANGER_PERCENT, MIN_NORMAL_SIZE, MIN_WARN_PERCENT, sanitize_poll_interval_secs,
     sanitize_sidebar_width, sanitize_window_pos, sanitize_window_size, save_config_to_path,
 };
 use crate::fonts::install_japanese_fonts;
@@ -70,6 +71,9 @@ pub(crate) fn evaluate_session_alert(
         AlertLevel::None
     };
 
+    let warn_recovery = (cfg.warn_percent - ALERT_RECOVERY_HYSTERESIS_PCT).max(0.0);
+    let danger_recovery = (cfg.danger_percent - ALERT_RECOVERY_HYSTERESIS_PCT).max(0.0);
+
     let mut triggered_usage_level: Option<AlertLevel> = None;
     match state.armed_level {
         AlertLevel::None => {
@@ -85,18 +89,14 @@ pub(crate) fn evaluate_session_alert(
             if raw_level == AlertLevel::Danger {
                 state.armed_level = AlertLevel::Danger;
                 triggered_usage_level = Some(AlertLevel::Danger);
-            } else if used_percent <= cfg.warn_percent - ALERT_RECOVERY_HYSTERESIS_PCT
-                && token_recovered
-            {
+            } else if used_percent <= warn_recovery && token_recovered {
                 state.armed_level = AlertLevel::None;
             }
         }
         AlertLevel::Danger => {
-            if used_percent <= cfg.warn_percent - ALERT_RECOVERY_HYSTERESIS_PCT && token_recovered {
+            if used_percent <= warn_recovery && token_recovered {
                 state.armed_level = AlertLevel::None;
-            } else if used_percent <= cfg.danger_percent - ALERT_RECOVERY_HYSTERESIS_PCT
-                && token_recovered
-            {
+            } else if used_percent <= danger_recovery && token_recovered {
                 state.armed_level = AlertLevel::Warning;
             }
         }
@@ -305,8 +305,10 @@ impl AgyMonitorApp {
         &mut self,
         inner_rect: Option<egui::Rect>,
         outer_rect: Option<egui::Rect>,
+        maximized: bool,
+        minimized: bool,
     ) {
-        if self.compact_mode {
+        if self.compact_mode || maximized || minimized {
             return;
         }
         let mut changed = false;
@@ -356,7 +358,18 @@ impl AgyMonitorApp {
 
     fn toggle_compact_mode(&mut self, ctx: &egui::Context) {
         if !self.compact_mode {
-            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let (inner_rect, maximized, minimized) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.inner_rect,
+                    vp.maximized.unwrap_or(false),
+                    vp.minimized.unwrap_or(false),
+                )
+            });
+            if !maximized
+                && !minimized
+                && let Some(rect) = inner_rect
+            {
                 let sz = rect.size();
                 if sz.x >= MIN_NORMAL_SIZE[0] - 1.0 && sz.y >= MIN_NORMAL_SIZE[1] - 1.0 {
                     let clamped = sanitize_window_size([sz.x, sz.y]);
@@ -387,13 +400,27 @@ impl AgyMonitorApp {
         self.mark_config_dirty();
     }
 
+    pub(crate) fn run_logic_pass(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+    ) -> Option<AlertEvaluation> {
+        let eval = self.evaluate_current_alert(ctx, snap);
+        self.maybe_save_debounced(ctx);
+        eval
+    }
+
     fn evaluate_current_alert(
         &mut self,
         ctx: &egui::Context,
         snap: &MonitorSnapshot,
     ) -> Option<AlertEvaluation> {
         let analysis = snap.analysis.as_ref()?;
-        let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let (focused, minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
+        });
+        let window_focused = focused && !minimized;
         let state = self
             .alert_states
             .entry(analysis.conversation_id.clone())
@@ -414,11 +441,22 @@ impl AgyMonitorApp {
 }
 
 impl eframe::App for AgyMonitorApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let snap = self.monitor.snapshot();
+        let _ = self.run_logic_pass(ctx, &snap);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let (inner_rect, outer_rect) = ui
-            .ctx()
-            .input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
-        self.record_window_geometry(inner_rect, outer_rect);
+        let (inner_rect, outer_rect, maximized, minimized) = ui.ctx().input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+            )
+        });
+        self.record_window_geometry(inner_rect, outer_rect, maximized, minimized);
 
         let snap = self.monitor.snapshot();
         self.render_ui(ui, &snap);
@@ -529,7 +567,7 @@ impl AgyMonitorApp {
                     if ui
                         .add(
                             egui::DragValue::new(&mut warn)
-                                .range(1.0..=99.0)
+                                .range(MIN_WARN_PERCENT..=MAX_WARN_PERCENT)
                                 .speed(0.5)
                                 .suffix("%"),
                         )
@@ -547,7 +585,7 @@ impl AgyMonitorApp {
                     if ui
                         .add(
                             egui::DragValue::new(&mut danger)
-                                .range(2.0..=100.0)
+                                .range(MIN_DANGER_PERCENT..=MAX_DANGER_PERCENT)
                                 .speed(0.5)
                                 .suffix("%"),
                         )
@@ -3707,6 +3745,8 @@ mod tests {
                 egui::pos2(50.0, 50.0),
                 COMPACT_SIZE,
             )),
+            false,
+            false,
         );
         assert_eq!(app.saved_normal_size, egui::vec2(1100.0, 760.0));
         assert_eq!(app.to_app_config().normal_window_size, [1100.0, 760.0]);
@@ -3722,6 +3762,36 @@ mod tests {
                 egui::pos2(100.0, 60.0),
                 egui::vec2(1280.0, 840.0),
             )),
+            false,
+            false,
+        );
+        assert_eq!(app.saved_normal_size, egui::vec2(1280.0, 840.0));
+        assert_eq!(app.saved_normal_pos, Some(egui::pos2(100.0, 60.0)));
+
+        // Maximized and minimized viewports must NOT overwrite saved normal size or position.
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1040.0),
+            )),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1040.0),
+            )),
+            true,
+            false,
+        );
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(-32000.0, -32000.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            false,
+            true,
         );
         assert_eq!(app.saved_normal_size, egui::vec2(1280.0, 840.0));
         assert_eq!(app.saved_normal_pos, Some(egui::pos2(100.0, 60.0)));
@@ -3913,5 +3983,56 @@ mod tests {
             texts.iter().any(|(t, _, _)| t == "危険"),
             "compact HUD must display danger alert badge"
         );
+    }
+
+    /// ALT-04: Minimized logic-only pass emits RequestUserAttention without UI rendering,
+    /// and low warn threshold (5% / <5%) remains recoverable at 0%.
+    #[test]
+    fn gui_15_minimized_logic_pass_emits_user_attention_and_low_warn_recovers() {
+        let (_tmp, mut app) = make_test_app();
+        let mut snap = sample_snapshot();
+        if let Some(a) = snap.analysis.as_mut() {
+            a.used_percent = 90.0;
+            a.used_tokens = 180_000;
+        }
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = Some(true);
+            vp.focused = Some(false);
+        }
+
+        let logic_out = ctx.run_logic(&raw, |ctx| {
+            let _ = app.run_logic_pass(ctx, &snap);
+        });
+        let cmds = logic_out
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical)
+            )),
+            "minimized logic pass must emit RequestUserAttention(Critical)"
+        );
+
+        // Low warn threshold (5%) recovers at 0% and re-triggers on next exceedance.
+        let cfg = AlertConfig {
+            warn_percent: 5.0,
+            danger_percent: 10.0,
+            token_limit_threshold: None,
+            compaction_alert: true,
+            taskbar_flash: true,
+        };
+        let mut st = AlertState::default();
+        let e1 = evaluate_session_alert(&mut st, 5.5, 5_500, 0, &cfg, false);
+        assert_eq!(e1.attention, Some(egui::UserAttentionType::Informational));
+        let e_recover = evaluate_session_alert(&mut st, 0.0, 0, 0, &cfg, false);
+        assert_eq!(e_recover.attention, None);
+        let e2 = evaluate_session_alert(&mut st, 5.2, 5_200, 0, &cfg, false);
+        assert_eq!(e2.attention, Some(egui::UserAttentionType::Informational));
     }
 }

@@ -21,6 +21,10 @@ pub const MAX_SIDEBAR_WIDTH: f32 = 460.0;
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
 pub const DEFAULT_WARN_PERCENT: f64 = 70.0;
 pub const DEFAULT_DANGER_PERCENT: f64 = 85.0;
+pub const MIN_WARN_PERCENT: f64 = 5.0;
+pub const MAX_WARN_PERCENT: f64 = 99.0;
+pub const MIN_DANGER_PERCENT: f64 = 6.0;
+pub const MAX_DANGER_PERCENT: f64 = 100.0;
 
 const MIN_WINDOW_POS_X: f32 = -4096.0;
 const MAX_WINDOW_POS_X: f32 = 8192.0;
@@ -61,9 +65,9 @@ impl AlertConfig {
         if !self.danger_percent.is_finite() {
             self.danger_percent = DEFAULT_DANGER_PERCENT;
         }
-        self.warn_percent = self.warn_percent.clamp(1.0, 99.0);
-        let min_danger = (self.warn_percent + 1.0).min(100.0);
-        self.danger_percent = self.danger_percent.clamp(min_danger, 100.0);
+        self.warn_percent = self.warn_percent.clamp(MIN_WARN_PERCENT, MAX_WARN_PERCENT);
+        let min_danger = (self.warn_percent + 1.0).clamp(MIN_DANGER_PERCENT, MAX_DANGER_PERCENT);
+        self.danger_percent = self.danger_percent.clamp(min_danger, MAX_DANGER_PERCENT);
         if self.token_limit_threshold == Some(0) {
             self.token_limit_threshold = None;
         }
@@ -182,6 +186,182 @@ pub fn sanitize_window_pos(pos: Option<[f32; 2]>) -> Option<[f32; 2]> {
         return None;
     }
     Some([x, y])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalRect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+/// Returns `true` if a window at `pos` with `size` has enough of its title bar
+/// overlapping at least one connected monitor work area to remain reachable.
+pub fn is_window_pos_visible_on_monitors(
+    pos: [f32; 2],
+    size: [f32; 2],
+    monitors: &[LogicalRect],
+) -> bool {
+    if sanitize_window_pos(Some(pos)).is_none() {
+        return false;
+    }
+    if monitors.is_empty() {
+        return true;
+    }
+    let width = size[0].max(100.0);
+    let height = size[1].max(40.0);
+    let title_bar_h = 40.0_f32.min(height);
+    let win_left = pos[0];
+    let win_right = pos[0] + width;
+    let win_top = pos[1];
+    let win_bottom = pos[1] + title_bar_h;
+    let min_visible_w = 100.0_f32.min(width * 0.5).max(32.0);
+    let min_visible_h = 24.0_f32.min(title_bar_h);
+
+    monitors.iter().any(|m| {
+        let overlap_w = (win_right.min(m.max_x) - win_left.max(m.min_x)).max(0.0);
+        let overlap_h = (win_bottom.min(m.max_y) - win_top.max(m.min_y)).max(0.0);
+        overlap_w >= min_visible_w && overlap_h >= min_visible_h
+    })
+}
+
+pub fn sanitize_window_pos_for_monitors(
+    pos: Option<[f32; 2]>,
+    size: [f32; 2],
+    monitors: &[LogicalRect],
+) -> Option<[f32; 2]> {
+    let pos = sanitize_window_pos(pos)?;
+    if is_window_pos_visible_on_monitors(pos, size, monitors) {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    type Hmonitor = *mut c_void;
+    type Hdc = *mut c_void;
+    type Lparam = isize;
+    type Bool = i32;
+    type DpiAwarenessContext = *mut c_void;
+
+    const MDT_EFFECTIVE_DPI: u32 = 0;
+    const DPI_AWARENESS_UNAWARE: i32 = 0;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: Hdc,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(Hmonitor, Hdc, *mut Rect, Lparam) -> Bool,
+            dw_data: Lparam,
+        ) -> Bool;
+        fn GetMonitorInfoW(hmonitor: Hmonitor, lpmi: *mut MonitorInfo) -> Bool;
+        fn GetThreadDpiAwarenessContext() -> DpiAwarenessContext;
+        fn GetAwarenessFromDpiAwarenessContext(value: DpiAwarenessContext) -> i32;
+    }
+
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: Hmonitor,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
+    struct EnumState {
+        is_dpi_unaware: bool,
+        rects: Vec<LogicalRect>,
+    }
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: Hmonitor,
+        _hdc: Hdc,
+        _rect: *mut Rect,
+        lparam: Lparam,
+    ) -> Bool {
+        // SAFETY: `lparam` points to the stack-allocated `EnumState` inside `connected_monitor_work_areas`.
+        let state = unsafe { &mut *(lparam as *mut EnumState) };
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+        };
+        // SAFETY: `info.cb_size` is initialized to `size_of::<MonitorInfo>()`.
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+            let scale = if state.is_dpi_unaware {
+                1.0_f32
+            } else {
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                // SAFETY: valid out-pointers for `GetDpiForMonitor`.
+                let hr = unsafe {
+                    GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                };
+                if hr == 0 && dpi_x > 0 {
+                    (dpi_x as f32) / 96.0
+                } else {
+                    1.0_f32
+                }
+            };
+            state.rects.push(LogicalRect {
+                min_x: (info.rc_work.left as f32) / scale,
+                min_y: (info.rc_work.top as f32) / scale,
+                max_x: (info.rc_work.right as f32) / scale,
+                max_y: (info.rc_work.bottom as f32) / scale,
+            });
+        }
+        1
+    }
+
+    // SAFETY: Querying thread DPI awareness and enumerating connected display monitors.
+    let is_dpi_unaware = unsafe {
+        let ctx = GetThreadDpiAwarenessContext();
+        GetAwarenessFromDpiAwarenessContext(ctx) == DPI_AWARENESS_UNAWARE
+    };
+    let mut state = EnumState {
+        is_dpi_unaware,
+        rects: Vec::new(),
+    };
+    // SAFETY: `state` outlives the synchronous `EnumDisplayMonitors` call.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            enum_proc,
+            (&mut state as *mut EnumState) as Lparam,
+        );
+    }
+    state.rects
+}
+
+#[cfg(not(windows))]
+pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
+    Vec::new()
 }
 
 pub fn sanitize_sidebar_width(width: f32) -> f32 {
@@ -543,5 +723,54 @@ mod tests {
         assert_eq!(sanitize_window_size([f32::NAN, 800.0]), DEFAULT_NORMAL_SIZE);
         assert_eq!(sanitize_window_size([0.0, 800.0]), DEFAULT_NORMAL_SIZE);
         assert_eq!(sanitize_window_size([1100.0, 750.0]), [1100.0, 750.0]);
+    }
+
+    /// CFG-07: Monitor work-area check rejects disconnected-monitor coords while keeping valid negative multi-monitor coords,
+    /// and AlertConfig::sanitize enforces the 5% minimum warn threshold.
+    #[test]
+    fn cfg_07_monitor_visibility_and_alert_warn_floor() {
+        let primary_only = [LogicalRect {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 1920.0,
+            max_y: 1040.0,
+        }];
+        let size = [1240.0, 820.0];
+
+        // Position from a disconnected right-hand external monitor must be reset.
+        assert_eq!(
+            sanitize_window_pos_for_monitors(Some([2300.0, 100.0]), size, &primary_only),
+            None
+        );
+        // Position on the connected primary monitor is kept.
+        assert_eq!(
+            sanitize_window_pos_for_monitors(Some([100.0, 80.0]), size, &primary_only),
+            Some([100.0, 80.0])
+        );
+
+        // Negative coordinate on a connected left-hand monitor is preserved.
+        let dual_monitors = [
+            LogicalRect {
+                min_x: -1920.0,
+                min_y: 0.0,
+                max_x: 0.0,
+                max_y: 1040.0,
+            },
+            primary_only[0],
+        ];
+        assert_eq!(
+            sanitize_window_pos_for_monitors(Some([-1500.0, 100.0]), size, &dual_monitors),
+            Some([-1500.0, 100.0])
+        );
+
+        // AlertConfig::sanitize enforces warn_percent >= 5.0 and danger_percent >= warn + 1.0.
+        let mut alert = AlertConfig {
+            warn_percent: 2.0,
+            danger_percent: 4.0,
+            ..Default::default()
+        };
+        alert.sanitize();
+        assert_eq!(alert.warn_percent, MIN_WARN_PERCENT);
+        assert_eq!(alert.danger_percent, MIN_DANGER_PERCENT);
     }
 }
