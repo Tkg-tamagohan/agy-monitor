@@ -496,6 +496,20 @@ pub fn extract_entry_model_slug(bytes: &[u8], is_step: bool) -> String {
     extract_entry_model_info(bytes, is_step).slug
 }
 
+fn record_unregistered_entry(
+    extracted: ExtractedEntryModel,
+    unregistered_model_id: &mut Option<u64>,
+    raw_model_slug: &mut Option<String>,
+) {
+    if unregistered_model_id.is_none()
+        && let Some(id) = extracted.raw_model_id
+        && lookup_model_id(id).is_none()
+    {
+        *unregistered_model_id = Some(id);
+        *raw_model_slug = extracted.raw_model_slug;
+    }
+}
+
 #[derive(Debug, Default)]
 struct DbModelScan {
     found_slugs: Vec<String>,
@@ -547,15 +561,11 @@ fn read_db_model_slugs(
                         if !extracted.slug.is_empty() {
                             found_slugs.push(extracted.slug);
                         } else {
-                            if unregistered_model_id.is_none()
-                                && let Some(id) = extracted.raw_model_id
-                                && lookup_model_id(id).is_none()
-                            {
-                                unregistered_model_id = Some(id);
-                            }
-                            if raw_model_slug.is_none() && extracted.raw_model_slug.is_some() {
-                                raw_model_slug = extracted.raw_model_slug;
-                            }
+                            record_unregistered_entry(
+                                extracted,
+                                &mut unregistered_model_id,
+                                &mut raw_model_slug,
+                            );
                         }
                     }
                 }
@@ -572,15 +582,11 @@ fn read_db_model_slugs(
                         if !extracted.slug.is_empty() {
                             found_slugs.push(extracted.slug);
                         } else {
-                            if unregistered_model_id.is_none()
-                                && let Some(id) = extracted.raw_model_id
-                                && lookup_model_id(id).is_none()
-                            {
-                                unregistered_model_id = Some(id);
-                            }
-                            if raw_model_slug.is_none() && extracted.raw_model_slug.is_some() {
-                                raw_model_slug = extracted.raw_model_slug;
-                            }
+                            record_unregistered_entry(
+                                extracted,
+                                &mut unregistered_model_id,
+                                &mut raw_model_slug,
+                            );
                         }
                     }
                 }

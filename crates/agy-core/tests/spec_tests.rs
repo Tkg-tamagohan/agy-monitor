@@ -2413,6 +2413,66 @@ fn model_03_unregistered_model_id_retained_without_polluting_cache() {
     );
 
     drop(handle);
+
+    // Separate records must NOT mix raw_model_slug from an older/different ID onto the newer ID
+    let mixed_conv_id = "22222222-3333-4444-5555-777777777777";
+    let mixed_db_path = app_data
+        .join("conversations")
+        .join(format!("{mixed_conv_id}.db"));
+    let mconn = Connection::open(&mixed_db_path).unwrap();
+    mconn
+        .execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+    // Older step (idx=1): unregistered ID 99888 WITH raw slug
+    let mut older_model = Vec::new();
+    encode_varint_field(1, 99888, &mut older_model);
+    encode_bytes_field(12, b"MODEL_PLACEHOLDER_M888", &mut older_model);
+    let mut older_meta = Vec::new();
+    encode_bytes_field(24, &older_model, &mut older_meta);
+    mconn
+        .execute(
+            "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+            [&older_meta],
+        )
+        .unwrap();
+
+    // Newer step (idx=2): unregistered ID 99999 WITHOUT raw slug
+    let mut newer_model = Vec::new();
+    encode_varint_field(1, 99999, &mut newer_model);
+    let mut newer_meta = Vec::new();
+    encode_bytes_field(24, &newer_model, &mut newer_meta);
+    mconn
+        .execute(
+            "INSERT INTO steps (idx, metadata) VALUES (2, ?1)",
+            [&newer_meta],
+        )
+        .unwrap();
+
+    // gen_metadata: different unregistered ID 99777 WITH raw slug
+    let mut gen_inner = Vec::new();
+    encode_varint_field(3, 99777, &mut gen_inner);
+    encode_bytes_field(19, b"MODEL_PLACEHOLDER_M777", &mut gen_inner);
+    let mut gen_root = Vec::new();
+    encode_bytes_field(1, &gen_inner, &mut gen_root);
+    mconn
+        .execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [&gen_root],
+        )
+        .unwrap();
+    drop(mconn);
+
+    let mixed_detected = detect_conversation_model(&app_data, mixed_conv_id, None);
+    assert_eq!(mixed_detected.info.raw_model_id, Some(99999));
+    assert_eq!(
+        mixed_detected.info.raw_model_slug, None,
+        "raw_model_slug from another record must not be attached to ID 99999"
+    );
+    assert!(!mixed_detected.model_from_db);
 }
 
 #[test]
@@ -2531,4 +2591,45 @@ fn ctx_07_cache_hit_drop_detection() {
             false, false, false, false, true, false, false, false, false, true
         ]
     );
+
+    // Integration check with real analyze_conversation output:
+    // explicit CHECKPOINT (both without tokens and with tokens) must reset baseline so the
+    // first PLANNER_RESPONSE immediately after compaction is never falsely flagged.
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("antigravity");
+    for (conv_id, cp_line) in [
+        (
+            "44444444-5555-6666-7777-888888888881",
+            "{\"step_index\":2,\"type\":\"CHECKPOINT\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"summary\"}\n",
+        ),
+        (
+            "44444444-5555-6666-7777-888888888882",
+            "{\"step_index\":2,\"type\":\"CHECKPOINT\",\"created_at\":\"2026-12-01T10:02:00Z\",\"input_tokens\":200,\"cache_read_tokens\":800,\"output_tokens\":50,\"content\":\"summary\"}\n",
+        ),
+    ] {
+        let logs = app_data
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = format!(
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"u0\"}}\n\
+             {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:01:00Z\",\"input_tokens\":200,\"cache_read_tokens\":800,\"output_tokens\":50,\"content\":\"p1\"}}\n\
+             {cp_line}\
+             {{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:03:00Z\",\"input_tokens\":700,\"cache_read_tokens\":300,\"output_tokens\":50,\"content\":\"p3-after-cp\"}}\n\
+             {{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:04:00Z\",\"input_tokens\":950,\"cache_read_tokens\":50,\"output_tokens\":50,\"content\":\"p4-real-drop\"}}\n"
+        );
+        std::fs::write(logs.join("transcript_full.jsonl"), transcript).unwrap();
+
+        let analysis = analyze_conversation(&app_data, conv_id, None, None).unwrap();
+        assert_eq!(analysis.step_summaries.len(), 5);
+        assert!(analysis.step_summaries[2].compacted);
+        assert!(!analysis.step_summaries[3].compacted);
+        assert_eq!(
+            detect_cache_hit_drops(&analysis.step_summaries),
+            vec![false, false, false, false, true],
+            "first response after explicit CHECKPOINT must not be flagged as cache drop ({conv_id})"
+        );
+    }
 }

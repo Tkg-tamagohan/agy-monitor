@@ -621,9 +621,7 @@ impl AgyMonitorApp {
                     );
                 });
 
-            if analysis.model.model_id.is_empty()
-                && let Some(raw_id) = analysis.model.raw_model_id
-            {
+            if let Some(raw_id) = analysis.model.raw_model_id {
                 let badge_resp = egui::Frame::new()
                     .fill(palette.bg_subtle)
                     .stroke(egui::Stroke::new(1.0, palette.warn))
@@ -638,14 +636,17 @@ impl AgyMonitorApp {
                         );
                     })
                     .response;
-                let tooltip = match analysis.model.raw_model_slug.as_deref() {
-                    Some(raw_slug) if !raw_slug.is_empty() => format!(
-                        "DB から未登録のモデル数値 ID ({raw_id}) を検出しました。\n生 slug: {raw_slug}\nmodels.rs の lookup_model_id への登録候補です。"
-                    ),
-                    _ => format!(
-                        "DB から未登録のモデル数値 ID ({raw_id}) を検出しました。\nmodels.rs の lookup_model_id への登録候補です。"
-                    ),
-                };
+                let mut tooltip =
+                    format!("DB から未登録のモデル数値 ID ({raw_id}) を検出しました。");
+                if !analysis.model.model_id.is_empty() {
+                    tooltip.push_str("\n表示中のモデル名は設定ファイル由来の代替値です。");
+                }
+                if let Some(raw_slug) = analysis.model.raw_model_slug.as_deref()
+                    && !raw_slug.is_empty()
+                {
+                    tooltip.push_str(&format!("\n生 slug: {raw_slug}"));
+                }
+                tooltip.push_str("\nmodels.rs の lookup_model_id への登録候補です。");
                 badge_resp.on_hover_text(tooltip);
             }
 
@@ -3017,6 +3018,30 @@ mod tests {
                 .iter()
                 .any(|(t, _, _)| t.starts_with("未登録 ID:")),
             "registered model must not show unregistered ID badge"
+        );
+
+        // Fallback model from pbtxt coexisting with unregistered DB ID must still show the badge
+        let mut fallback_snap = sample_snapshot();
+        if let Some(a) = fallback_snap.analysis.as_mut() {
+            a.model.model_id = "claude-opus-4-6".to_string();
+            a.model.model_label = "Claude Opus 4.6".to_string();
+            a.model.raw_model_id = Some(99999);
+            a.model.raw_model_slug = None;
+        }
+        let _ = run_shapes(&mut app, &fallback_snap);
+        let fallback_shapes = run_shapes(&mut app, &fallback_snap);
+        let fallback_texts = collect_rendered_texts(&fallback_shapes);
+        assert!(
+            fallback_texts
+                .iter()
+                .any(|(t, _, _)| t == "Claude Opus 4.6"),
+            "fallback model label should still render"
+        );
+        assert!(
+            fallback_texts
+                .iter()
+                .any(|(t, _, _)| t == "未登録 ID: 99999"),
+            "unregistered ID badge must still render when pbtxt fallback model_id is present"
         );
     }
 }
