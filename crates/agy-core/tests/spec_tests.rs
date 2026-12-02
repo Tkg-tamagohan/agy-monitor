@@ -4,7 +4,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agy_core::CoreError;
 use agy_core::analyzer::{
-    ContextBuckets, analyze_conversation, est_text_tokens, reconcile_active_buckets,
+    ContextBuckets, StepSummary, analyze_conversation, detect_cache_hit_drops, est_text_tokens,
+    reconcile_active_buckets,
 };
 use agy_core::fingerprint::{DbFingerprint, FileStamp, TranscriptFingerprint};
 use agy_core::models::{
@@ -2302,4 +2303,333 @@ fn mon_09_refresh_usage_while_paused_includes_new_session() {
     assert_eq!(rep.total_output_tokens, 130);
 
     drop(handle);
+}
+
+#[test]
+fn model_03_unregistered_model_id_retained_without_polluting_cache() {
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("antigravity");
+    std::fs::create_dir_all(app_data.join("conversations")).unwrap();
+
+    let conv_id = "22222222-3333-4444-5555-666666666666";
+    let db_path = app_data.join("conversations").join(format!("{conv_id}.db"));
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+        .unwrap();
+
+    // Unregistered numeric model ID 99999 with placeholder raw slug
+    let mut step_model = Vec::new();
+    encode_varint_field(1, 99999, &mut step_model);
+    encode_bytes_field(12, b"MODEL_PLACEHOLDER_M999", &mut step_model);
+    let mut step_meta = Vec::new();
+    encode_bytes_field(24, &step_model, &mut step_meta);
+    conn.execute(
+        "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+        [&step_meta],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Detailed detection retains raw_model_id and raw_model_slug without marking model_from_db
+    let detected = detect_conversation_model(&app_data, conv_id, None);
+    assert!(detected.info.model_id.is_empty());
+    assert_eq!(detected.info.model_label, "Default model");
+    assert_eq!(detected.info.raw_model_id, Some(99999));
+    assert_eq!(
+        detected.info.raw_model_slug.as_deref(),
+        Some("MODEL_PLACEHOLDER_M999")
+    );
+    assert!(!detected.model_from_db);
+    assert!(!detected.db_busy);
+
+    // Lightweight sidebar lookup must NOT emit a synthetic label or pollute model_label_cache
+    assert_eq!(
+        detect_conversation_model_label_from_db(&app_data, conv_id),
+        (None, false)
+    );
+
+    // End-to-end MonitorHandle check: sidebar model_label stays empty while analysis retains raw_model_id
+    let sum_db = app_data.join("conversation_summaries.db");
+    let sconn = Connection::open(&sum_db).unwrap();
+    sconn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                root_session_id TEXT,
+                parent_session_id TEXT,
+                project_id TEXT,
+                workspace_uris TEXT,
+                agent_name TEXT,
+                is_subagent INTEGER,
+                updated_at TEXT
+            );",
+        )
+        .unwrap();
+    sconn
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'Unregistered Test', '', '', '', '', '', 0, '2026-12-01T10:00:00Z')",
+            [conv_id],
+        )
+        .unwrap();
+    drop(sconn);
+
+    let logs_dir = app_data
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("transcript.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"hi\"}\n",
+    )
+    .unwrap();
+
+    let paths = GeminiPaths::from_gemini_dir(tmp.path().to_path_buf());
+    let mut cfg = MonitorConfig::new(paths);
+    cfg.poll_interval = Duration::from_secs(60);
+    let handle = MonitorHandle::start(cfg);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if handle.snapshot().analysis.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snap = handle.snapshot();
+    let analysis = snap.analysis.expect("analysis should be populated");
+    assert_eq!(analysis.model.model_id, "");
+    assert_eq!(analysis.model.raw_model_id, Some(99999));
+    assert_eq!(
+        analysis.model.raw_model_slug.as_deref(),
+        Some("MODEL_PLACEHOLDER_M999")
+    );
+    let summary = snap.index.by_id.get(conv_id).expect("session in index");
+    assert!(
+        summary.model_label.is_empty(),
+        "unregistered model ID must not pollute sidebar model_label"
+    );
+
+    drop(handle);
+
+    // Separate records must NOT mix raw_model_slug from an older/different ID onto the newer ID
+    let mixed_conv_id = "22222222-3333-4444-5555-777777777777";
+    let mixed_db_path = app_data
+        .join("conversations")
+        .join(format!("{mixed_conv_id}.db"));
+    let mconn = Connection::open(&mixed_db_path).unwrap();
+    mconn
+        .execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+    // Older step (idx=1): unregistered ID 99888 WITH raw slug
+    let mut older_model = Vec::new();
+    encode_varint_field(1, 99888, &mut older_model);
+    encode_bytes_field(12, b"MODEL_PLACEHOLDER_M888", &mut older_model);
+    let mut older_meta = Vec::new();
+    encode_bytes_field(24, &older_model, &mut older_meta);
+    mconn
+        .execute(
+            "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+            [&older_meta],
+        )
+        .unwrap();
+
+    // Newer step (idx=2): unregistered ID 99999 WITHOUT raw slug
+    let mut newer_model = Vec::new();
+    encode_varint_field(1, 99999, &mut newer_model);
+    let mut newer_meta = Vec::new();
+    encode_bytes_field(24, &newer_model, &mut newer_meta);
+    mconn
+        .execute(
+            "INSERT INTO steps (idx, metadata) VALUES (2, ?1)",
+            [&newer_meta],
+        )
+        .unwrap();
+
+    // gen_metadata: different unregistered ID 99777 WITH raw slug
+    let mut gen_inner = Vec::new();
+    encode_varint_field(3, 99777, &mut gen_inner);
+    encode_bytes_field(19, b"MODEL_PLACEHOLDER_M777", &mut gen_inner);
+    let mut gen_root = Vec::new();
+    encode_bytes_field(1, &gen_inner, &mut gen_root);
+    mconn
+        .execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (1, ?1)",
+            [&gen_root],
+        )
+        .unwrap();
+    drop(mconn);
+
+    let mixed_detected = detect_conversation_model(&app_data, mixed_conv_id, None);
+    assert_eq!(mixed_detected.info.raw_model_id, Some(99999));
+    assert_eq!(
+        mixed_detected.info.raw_model_slug, None,
+        "raw_model_slug from another record must not be attached to ID 99999"
+    );
+    assert!(!mixed_detected.model_from_db);
+}
+
+#[test]
+fn model_04_gemini_4_neon_verified_ids_and_labels() {
+    assert_eq!(lookup_model_id(1533), Some("gemini-4-neon-medium"));
+    assert_eq!(lookup_model_id(1534), Some("gemini-4-neon-low"));
+    assert_eq!(lookup_model_id(1530), Some("gemini-4-hydrogen-high"));
+
+    assert_eq!(
+        normalize_model_slug("Gemini 4 Neon (Medium)"),
+        "gemini-4-neon-medium"
+    );
+    assert_eq!(
+        normalize_model_slug("Gemini 4 Neon (Low)"),
+        "gemini-4-neon-low"
+    );
+    assert_eq!(
+        format_model_label("gemini-4-neon-medium"),
+        "Gemini 4 Neon (Medium)"
+    );
+    assert_eq!(
+        format_model_label("gemini-4-neon-low"),
+        "Gemini 4 Neon (Low)"
+    );
+    assert_eq!(
+        format_model_short_label("Gemini 4 Neon (Medium)"),
+        "Gemini 4 Neon (M)"
+    );
+    assert_eq!(
+        format_model_short_label("Gemini 4 Neon (Low)"),
+        "Gemini 4 Neon (L)"
+    );
+
+    let info = resolve_model_context_limit("gemini-4-neon-medium", 0);
+    assert_eq!(info.model_id, "gemini-4-neon-medium");
+    assert_eq!(info.model_label, "Gemini 4 Neon (Medium)");
+    assert_eq!(info.model_max_tokens, 1_048_576);
+    assert_eq!(info.context_limit, 256_000);
+    assert_eq!(info.raw_model_id, None);
+    assert_eq!(info.raw_model_slug, None);
+
+    // Anonymized synthetic DB containing only numeric ID 1533
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("antigravity");
+    std::fs::create_dir_all(app_data.join("conversations")).unwrap();
+    let conv_id = "33333333-4444-5555-6666-777777777777";
+    let db_path = app_data.join("conversations").join(format!("{conv_id}.db"));
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+        .unwrap();
+    let mut step_model = Vec::new();
+    encode_varint_field(1, 1533, &mut step_model);
+    let mut step_meta = Vec::new();
+    encode_bytes_field(24, &step_model, &mut step_meta);
+    conn.execute(
+        "INSERT INTO steps (idx, metadata) VALUES (1, ?1)",
+        [&step_meta],
+    )
+    .unwrap();
+    drop(conn);
+
+    let detected = detect_conversation_model(&app_data, conv_id, None);
+    assert_eq!(detected.info.model_id, "gemini-4-neon-medium");
+    assert_eq!(detected.info.model_label, "Gemini 4 Neon (Medium)");
+    assert_eq!(detected.info.raw_model_id, None);
+    assert!(detected.model_from_db);
+    assert_eq!(
+        detect_conversation_model_label_from_db(&app_data, conv_id),
+        (Some("Gemini 4 Neon (Medium)".to_string()), false)
+    );
+}
+
+#[test]
+fn ctx_07_cache_hit_drop_detection() {
+    let make_step = |idx: u64, prompt: u64, cached: u64, compacted: bool| StepSummary {
+        step_index: idx,
+        step_type: if prompt > 0 { "PLANNER" } else { "USER" }.to_string(),
+        source: "full".to_string(),
+        status: "DONE".to_string(),
+        created_at: None,
+        prompt_tokens: prompt,
+        uncached_tokens: prompt.saturating_sub(cached),
+        cached_tokens: cached,
+        output_tokens: 0,
+        est_tokens: 0,
+        compacted,
+        summary: String::new(),
+    };
+
+    let steps = vec![
+        // 0: prompt_tokens == 0 -> excluded
+        make_step(0, 0, 0, false),
+        // 1: first turn with prompt_tokens > 0 (85.0%) -> excluded
+        make_step(1, 1000, 850, false),
+        // 2: prompt_tokens == 0 between turns -> excluded, does not overwrite prev_hit (85.0%)
+        make_step(2, 0, 0, false),
+        // 3: drop by 19.9pt (85.0% -> 65.1%) -> below 20.0pt threshold -> false
+        make_step(3, 1000, 651, false),
+        // 4: drop by exactly 20.0pt (65.1% -> 45.1%) -> true
+        make_step(4, 1000, 451, false),
+        // 5: recovery to 90.0% -> false
+        make_step(5, 1000, 900, false),
+        // 6: huge drop (90.0% -> 20.0%) WITH compaction -> excluded (false), updates prev_hit to 20.0%
+        make_step(6, 1000, 200, true),
+        // 7: 20.0% -> 10.0% (only 10.0pt drop after compaction baseline) -> false
+        make_step(7, 1000, 100, false),
+        // 8: recovery to 80.0% -> false
+        make_step(8, 1000, 800, false),
+        // 9: normal steep drop (80.0% -> 50.0%, 30.0pt) -> true
+        make_step(9, 1000, 500, false),
+    ];
+
+    assert_eq!(
+        detect_cache_hit_drops(&steps),
+        vec![
+            false, false, false, false, true, false, false, false, false, true
+        ]
+    );
+
+    // Integration check with real analyze_conversation output:
+    // explicit CHECKPOINT (both without tokens and with tokens) must reset baseline so the
+    // first PLANNER_RESPONSE immediately after compaction is never falsely flagged.
+    let tmp = TempDir::new().unwrap();
+    let app_data = tmp.path().join("antigravity");
+    for (conv_id, cp_line) in [
+        (
+            "44444444-5555-6666-7777-888888888881",
+            "{\"step_index\":2,\"type\":\"CHECKPOINT\",\"created_at\":\"2026-12-01T10:02:00Z\",\"content\":\"summary\"}\n",
+        ),
+        (
+            "44444444-5555-6666-7777-888888888882",
+            "{\"step_index\":2,\"type\":\"CHECKPOINT\",\"created_at\":\"2026-12-01T10:02:00Z\",\"input_tokens\":200,\"cache_read_tokens\":800,\"output_tokens\":50,\"content\":\"summary\"}\n",
+        ),
+    ] {
+        let logs = app_data
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = format!(
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"u0\"}}\n\
+             {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:01:00Z\",\"input_tokens\":200,\"cache_read_tokens\":800,\"output_tokens\":50,\"content\":\"p1\"}}\n\
+             {cp_line}\
+             {{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:03:00Z\",\"input_tokens\":700,\"cache_read_tokens\":300,\"output_tokens\":50,\"content\":\"p3-after-cp\"}}\n\
+             {{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-01T10:04:00Z\",\"input_tokens\":950,\"cache_read_tokens\":50,\"output_tokens\":50,\"content\":\"p4-real-drop\"}}\n"
+        );
+        std::fs::write(logs.join("transcript_full.jsonl"), transcript).unwrap();
+
+        let analysis = analyze_conversation(&app_data, conv_id, None, None).unwrap();
+        assert_eq!(analysis.step_summaries.len(), 5);
+        assert!(analysis.step_summaries[2].compacted);
+        assert!(!analysis.step_summaries[3].compacted);
+        assert_eq!(
+            detect_cache_hit_drops(&analysis.step_summaries),
+            vec![false, false, false, false, true],
+            "first response after explicit CHECKPOINT must not be flagged as cache drop ({conv_id})"
+        );
+    }
 }

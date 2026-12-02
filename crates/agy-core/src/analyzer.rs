@@ -111,6 +111,46 @@ impl StepSummary {
     }
 }
 
+pub const CACHE_HIT_DROP_THRESHOLD_POINTS: f64 = 20.0;
+
+/// Returns a flag per step indicating whether `Hit%` dropped by at least
+/// `CACHE_HIT_DROP_THRESHOLD_POINTS` (20.0 percentage points) compared to the
+/// previous step with `prompt_tokens > 0` while `compacted == false`.
+/// Explicit `CHECKPOINT` steps reset the comparison baseline so the first
+/// measured response after compaction is never falsely flagged.
+/// The first turn with `prompt_tokens > 0` and any step with `prompt_tokens == 0`
+/// are never flagged.
+pub fn detect_cache_hit_drops(steps: &[StepSummary]) -> Vec<bool> {
+    let mut drops = Vec::with_capacity(steps.len());
+    let mut prev_hit: Option<f64> = None;
+
+    for step in steps {
+        if step.step_type == "CHECKPOINT" {
+            drops.push(false);
+            prev_hit = None;
+            continue;
+        }
+        if step.prompt_tokens == 0 {
+            drops.push(false);
+            if step.compacted {
+                prev_hit = None;
+            }
+            continue;
+        }
+        let cur_hit = step.cache_hit_percent();
+        let is_drop = match prev_hit {
+            Some(prev) if !step.compacted => {
+                (prev - cur_hit) >= CACHE_HIT_DROP_THRESHOLD_POINTS - 1e-9
+            }
+            _ => false,
+        };
+        drops.push(is_drop);
+        prev_hit = Some(cur_hit);
+    }
+
+    drops
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnedSubagent {
     pub type_name: String,
