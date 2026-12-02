@@ -553,6 +553,22 @@ impl eframe::App for AgyMonitorApp {
     }
 }
 
+enum SidebarPinnedEntry<'a> {
+    Root(
+        &'a agy_core::sessions::SessionTreeNode,
+        Vec<&'a SessionSummary>,
+    ),
+    Standalone(&'a SessionSummary),
+}
+
+struct SidebarEntries<'a> {
+    pinned: Vec<SidebarPinnedEntry<'a>>,
+    normal: Vec<(
+        &'a agy_core::sessions::SessionTreeNode,
+        Vec<&'a SessionSummary>,
+    )>,
+}
+
 impl AgyMonitorApp {
     fn surface_enabled(&self, surface: Surface) -> bool {
         self.surface_filter[surface_index(surface)]
@@ -595,11 +611,33 @@ impl AgyMonitorApp {
         res
     }
 
-    fn visible_sidebar_session_ids(&self, snap: &MonitorSnapshot) -> Vec<String> {
+    fn collect_sidebar_entries<'a>(&self, snap: &'a MonitorSnapshot) -> SidebarEntries<'a> {
         let proj_filter = self.effective_project_filter(snap);
         let q = self.search_query.trim().to_lowercase();
-        let mut out = Vec::new();
-        let mut pinned_roots = HashSet::new();
+
+        let root_id_set: HashSet<&str> = snap
+            .index
+            .roots
+            .iter()
+            .map(|n| n.summary.conversation_id.as_str())
+            .collect();
+
+        // Pre-compute visible standalone pinned sessions (e.g., pinned subagents) so they are
+        // excluded from parent nodes' matching_children and never duplicated.
+        let mut pinned_standalone_ids: HashSet<&str> = HashSet::new();
+        for pin_id in &self.pinned_session_ids {
+            if root_id_set.contains(pin_id.as_str()) {
+                continue;
+            }
+            if let Some(summary) = snap.index.by_id.get(pin_id)
+                && self.session_passes_filters(summary, proj_filter, &q)
+            {
+                pinned_standalone_ids.insert(summary.conversation_id.as_str());
+            }
+        }
+
+        let mut pinned = Vec::new();
+        let mut pinned_root_ids: HashSet<&str> = HashSet::new();
 
         // 1. Pinned group (in saved pin order; missing IDs ignored)
         for pin_id in &self.pinned_session_ids {
@@ -619,36 +657,28 @@ impl AgyMonitorApp {
                     .children
                     .iter()
                     .filter(|c| {
-                        self.surface_enabled(c.surface)
+                        !pinned_standalone_ids.contains(c.conversation_id.as_str())
+                            && self.surface_enabled(c.surface)
                             && (q.is_empty() || session_matches_query(c, &q))
                     })
                     .collect();
                 if !root_matches && matching_children.is_empty() {
                     continue;
                 }
-                pinned_roots.insert(root.conversation_id.as_str());
-                out.push(root.conversation_id.clone());
-                let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
-                    true
-                } else {
-                    self.expanded_roots.contains(&root.conversation_id)
-                };
-                if is_expanded {
-                    for child in matching_children {
-                        out.push(child.conversation_id.clone());
-                    }
-                }
+                pinned_root_ids.insert(root.conversation_id.as_str());
+                pinned.push(SidebarPinnedEntry::Root(node, matching_children));
             } else if let Some(summary) = snap.index.by_id.get(pin_id)
-                && self.session_passes_filters(summary, proj_filter, &q)
+                && pinned_standalone_ids.contains(summary.conversation_id.as_str())
             {
-                out.push(summary.conversation_id.clone());
+                pinned.push(SidebarPinnedEntry::Standalone(summary));
             }
         }
 
-        // 2. Unpinned root sessions
+        // 2. Normal root sessions (excluding roots already shown in Pinned group)
+        let mut normal = Vec::new();
         for node in &snap.index.roots {
             let root = &node.summary;
-            if pinned_roots.contains(root.conversation_id.as_str()) {
+            if pinned_root_ids.contains(root.conversation_id.as_str()) {
                 continue;
             }
             if !proj_filter.is_empty() && root.project_key != proj_filter {
@@ -660,13 +690,49 @@ impl AgyMonitorApp {
                 .children
                 .iter()
                 .filter(|c| {
-                    self.surface_enabled(c.surface)
+                    !pinned_standalone_ids.contains(c.conversation_id.as_str())
+                        && self.surface_enabled(c.surface)
                         && (q.is_empty() || session_matches_query(c, &q))
                 })
                 .collect();
             if !root_matches && matching_children.is_empty() {
                 continue;
             }
+            normal.push((node, matching_children));
+        }
+
+        SidebarEntries { pinned, normal }
+    }
+
+    fn visible_sidebar_session_ids(&self, snap: &MonitorSnapshot) -> Vec<String> {
+        let q = self.search_query.trim();
+        let entries = self.collect_sidebar_entries(snap);
+        let mut out = Vec::new();
+
+        for entry in entries.pinned {
+            match entry {
+                SidebarPinnedEntry::Root(node, matching_children) => {
+                    let root = &node.summary;
+                    out.push(root.conversation_id.clone());
+                    let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
+                        true
+                    } else {
+                        self.expanded_roots.contains(&root.conversation_id)
+                    };
+                    if is_expanded {
+                        for child in matching_children {
+                            out.push(child.conversation_id.clone());
+                        }
+                    }
+                }
+                SidebarPinnedEntry::Standalone(summary) => {
+                    out.push(summary.conversation_id.clone());
+                }
+            }
+        }
+
+        for (node, matching_children) in entries.normal {
+            let root = &node.summary;
             out.push(root.conversation_id.clone());
             let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
                 true
@@ -679,6 +745,7 @@ impl AgyMonitorApp {
                 }
             }
         }
+
         out
     }
 
@@ -1089,8 +1156,8 @@ impl AgyMonitorApp {
         palette: &Palette,
     ) {
         let root = &node.summary;
-        let has_children = !node.children.is_empty();
-        let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
+        let has_children = !matching_children.is_empty();
+        let is_expanded = if !q.is_empty() && has_children {
             true
         } else {
             self.expanded_roots.contains(&root.conversation_id)
@@ -1115,7 +1182,7 @@ impl AgyMonitorApp {
 
             let time_str = format_mtime_short(root.effective_mtime_ms);
             let sub_tag = if has_children {
-                format!(" [{}]", node.children.len())
+                format!(" [{}]", matching_children.len())
             } else {
                 String::new()
             };
@@ -1357,68 +1424,22 @@ impl AgyMonitorApp {
                 ui.separator();
 
                 let q = self.search_query.trim().to_lowercase();
-                let proj_filter = self.project_filter.clone();
+                let entries = self.collect_sidebar_entries(snap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut any_shown = false;
+                        let any_shown = !entries.pinned.is_empty() || !entries.normal.is_empty();
 
-                        // 1. Pinned group (apply project, surface, search filters; ignore missing IDs)
-                        enum PinnedEntry<'a> {
-                            Root(
-                                &'a agy_core::sessions::SessionTreeNode,
-                                Vec<&'a SessionSummary>,
-                            ),
-                            Standalone(&'a SessionSummary),
-                        }
-                        let mut pinned_entries: Vec<PinnedEntry<'_>> = Vec::new();
-                        let mut pinned_root_ids: HashSet<String> = HashSet::new();
-                        let pinned_ids_snapshot = self.pinned_session_ids.clone();
-
-                        for pin_id in &pinned_ids_snapshot {
-                            if let Some(node) = snap
-                                .index
-                                .roots
-                                .iter()
-                                .find(|n| n.summary.conversation_id == *pin_id)
-                            {
-                                let root = &node.summary;
-                                if !proj_filter.is_empty() && root.project_key != proj_filter {
-                                    continue;
-                                }
-                                let root_matches = self.surface_enabled(root.surface)
-                                    && (q.is_empty() || session_matches_query(root, &q));
-                                let matching_children: Vec<&SessionSummary> = node
-                                    .children
-                                    .iter()
-                                    .filter(|c| {
-                                        self.surface_enabled(c.surface)
-                                            && (q.is_empty() || session_matches_query(c, &q))
-                                    })
-                                    .collect();
-                                if !root_matches && matching_children.is_empty() {
-                                    continue;
-                                }
-                                pinned_root_ids.insert(root.conversation_id.clone());
-                                pinned_entries.push(PinnedEntry::Root(node, matching_children));
-                            } else if let Some(summary) = snap.index.by_id.get(pin_id)
-                                && self.session_passes_filters(summary, &proj_filter, &q)
-                            {
-                                pinned_entries.push(PinnedEntry::Standalone(summary));
-                            }
-                        }
-
-                        if !pinned_entries.is_empty() {
-                            any_shown = true;
+                        if !entries.pinned.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("ピン留め ({})", pinned_entries.len()))
+                                egui::RichText::new(format!("ピン留め ({})", entries.pinned.len()))
                                     .small()
                                     .strong()
                                     .color(palette.warn),
                             );
-                            for entry in pinned_entries {
+                            for entry in entries.pinned {
                                 match entry {
-                                    PinnedEntry::Root(node, matching_children) => {
+                                    SidebarPinnedEntry::Root(node, matching_children) => {
                                         self.render_sidebar_root_node(
                                             ui,
                                             snap,
@@ -1428,7 +1449,7 @@ impl AgyMonitorApp {
                                             palette,
                                         );
                                     }
-                                    PinnedEntry::Standalone(summary) => {
+                                    SidebarPinnedEntry::Standalone(summary) => {
                                         self.render_sidebar_child_row(
                                             ui, snap, summary, palette, 4.0,
                                         );
@@ -1438,32 +1459,7 @@ impl AgyMonitorApp {
                             ui.separator();
                         }
 
-                        // 2. Normal root sessions (excluding roots already shown in Pinned group)
-                        for node in &snap.index.roots {
-                            let root = &node.summary;
-                            if pinned_root_ids.contains(&root.conversation_id) {
-                                continue;
-                            }
-                            if !proj_filter.is_empty() && root.project_key != proj_filter {
-                                continue;
-                            }
-
-                            let root_matches = self.surface_enabled(root.surface)
-                                && (q.is_empty() || session_matches_query(root, &q));
-                            let matching_children: Vec<&SessionSummary> = node
-                                .children
-                                .iter()
-                                .filter(|c| {
-                                    self.surface_enabled(c.surface)
-                                        && (q.is_empty() || session_matches_query(c, &q))
-                                })
-                                .collect();
-
-                            if !root_matches && matching_children.is_empty() {
-                                continue;
-                            }
-                            any_shown = true;
-
+                        for (node, matching_children) in entries.normal {
                             self.render_sidebar_root_node(
                                 ui,
                                 snap,
@@ -2191,14 +2187,28 @@ impl AgyMonitorApp {
                     let filtered_active =
                         self.step_type_filter != StepTypeFilter::All || !q_lower.is_empty();
                     if filtered_active {
-                        ui.label(
-                            egui::RichText::new(format!(
+                        let filter_note = if filtered_rows.len() > 200 {
+                            let cap_kind = if self.steps_newest_first {
+                                "最新 200 件表示"
+                            } else {
+                                "先頭 200 件表示"
+                            };
+                            format!(
+                                "絞り込み結果: {} / {} 件（{cap_kind}）",
+                                filtered_rows.len(),
+                                analysis.step_summaries.len()
+                            )
+                        } else {
+                            format!(
                                 "絞り込み結果: {} / {} 件",
                                 filtered_rows.len(),
                                 analysis.step_summaries.len()
-                            ))
-                            .small()
-                            .color(palette.text_muted),
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(filter_note)
+                                .small()
+                                .color(palette.text_muted),
                         );
                     }
 
@@ -5109,6 +5119,79 @@ mod tests {
         );
         app.search_query.clear();
 
+        // Pinning a subagent child while parent is expanded must not duplicate the child row
+        // (neither when only child is pinned nor when both parent and child are pinned).
+        let mut snap_with_child = snap.clone();
+        let child_sub = SessionSummary {
+            conversation_id: "id-app-child".to_string(),
+            display_title: "App Subagent Child".to_string(),
+            surface: Surface::App,
+            effective_mtime_ms: 2500,
+            parent_conversation_id: "id-app".to_string(),
+            is_subagent: true,
+            nesting_depth: 1,
+            model_label: String::new(),
+            ..template
+        };
+        snap_with_child
+            .index
+            .by_id
+            .insert("id-app-child".to_string(), child_sub.clone());
+        snap_with_child.index.roots[0].children.push(child_sub);
+        app.expanded_roots.insert("id-app".to_string());
+        app.pinned_session_ids = vec!["id-app-child".to_string()];
+
+        let run_child_frame = |app: &mut AgyMonitorApp| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, &snap_with_child);
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            texts
+        };
+
+        let texts_pinned_child = run_child_frame(&mut app);
+        let child_render_count = texts_pinned_child
+            .iter()
+            .filter(|(t, r, _)| r.left() < 290.0 && t.contains("App Subagent Child"))
+            .count();
+        assert_eq!(
+            child_render_count, 1,
+            "pinned child must render once in Pinned group and not duplicate under expanded parent"
+        );
+        let visible_ids = app.visible_sidebar_session_ids(&snap_with_child);
+        assert_eq!(
+            visible_ids
+                .iter()
+                .filter(|id| id.as_str() == "id-app-child")
+                .count(),
+            1,
+            "visible_sidebar_session_ids must not duplicate pinned child"
+        );
+
+        // Both parent and child pinned -> still rendered once each without duplication
+        app.pinned_session_ids = vec!["id-app".to_string(), "id-app-child".to_string()];
+        let texts_both_pinned = run_child_frame(&mut app);
+        let child_render_count_both = texts_both_pinned
+            .iter()
+            .filter(|(t, r, _)| r.left() < 290.0 && t.contains("App Subagent Child"))
+            .count();
+        assert_eq!(
+            child_render_count_both, 1,
+            "pinned child must not duplicate inside Pinned group when parent is also pinned"
+        );
+        assert_eq!(
+            app.visible_sidebar_session_ids(&snap_with_child)
+                .iter()
+                .filter(|id| id.as_str() == "id-app-child")
+                .count(),
+            1
+        );
+
         // Fill pins to 50 -> further pin attempts rejected
         app.pinned_session_ids = (0..MAX_PINNED_SESSIONS)
             .map(|i| format!("dummy-pin-{i}"))
@@ -5124,7 +5207,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let id1 = "11111111-1111-1111-1111-111111111111".to_string();
         let id2 = "22222222-2222-2222-2222-222222222222".to_string();
-        for (id, title) in [(&id1, "First Session"), (&id2, "Second Session")] {
+        let child1 = "33333333-3333-3333-3333-333333333333".to_string();
+        for (id, title) in [
+            (&id1, "First Session"),
+            (&id2, "Second Session"),
+            (&child1, "Pinned Child Session"),
+        ] {
             let logs = tmp
                 .path()
                 .join("antigravity")
@@ -5222,15 +5310,25 @@ mod tests {
             conversation_id: id2.clone(),
             display_title: "Second Session".to_string(),
             effective_mtime_ms: 1000,
+            ..template.clone()
+        };
+        let c1 = SessionSummary {
+            conversation_id: child1.clone(),
+            display_title: "Pinned Child Session".to_string(),
+            effective_mtime_ms: 1500,
+            parent_conversation_id: id1.clone(),
+            is_subagent: true,
+            nesting_depth: 1,
             ..template
         };
         snap.index.by_id.clear();
         snap.index.by_id.insert(id1.clone(), s1.clone());
         snap.index.by_id.insert(id2.clone(), s2.clone());
+        snap.index.by_id.insert(child1.clone(), c1.clone());
         snap.index.roots = vec![
             SessionTreeNode {
                 summary: s1,
-                children: vec![],
+                children: vec![c1],
             },
             SessionTreeNode {
                 summary: s2,
@@ -5294,6 +5392,60 @@ mod tests {
             s.selected_id.as_deref() == Some(id1.as_str())
         });
         assert_eq!(live_after_up.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        // 3b. With child1 pinned and parent id1 expanded, Down/Up traverses [child1, id1, id2] without oscillation
+        app.pinned_session_ids = vec![child1.clone()];
+        app.expanded_roots.insert(id1.clone());
+        assert_eq!(
+            app.visible_sidebar_session_ids(&snap),
+            vec![child1.clone(), id1.clone(), id2.clone()]
+        );
+        snap.selected_id = Some(child1.clone());
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let live_step1 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id1.as_str())
+        });
+        assert_eq!(live_step1.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let live_step2 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id2.as_str())
+        });
+        assert_eq!(live_step2.selected_id.as_deref(), Some(id2.as_str()));
+        snap.selected_id = Some(id2.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        let live_back1 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id1.as_str())
+        });
+        assert_eq!(live_back1.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        let live_back2 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(child1.as_str())
+        });
+        assert_eq!(live_back2.selected_id.as_deref(), Some(child1.as_str()));
+        app.pinned_session_ids.clear();
+        app.expanded_roots.clear();
         snap.selected_id = Some(id1.clone());
 
         // 4. Ctrl+Shift+M toggles compact mode on and off
