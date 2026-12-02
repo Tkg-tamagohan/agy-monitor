@@ -21,12 +21,22 @@ use crate::usage::{
 
 const MAX_MODEL_SCANS_PER_TICK: usize = 40;
 const MODEL_BACKFILL_INTERVAL: Duration = Duration::from_millis(50);
+pub const MIN_POLL_INTERVAL_SECS: u64 = 1;
+pub const MAX_POLL_INTERVAL_SECS: u64 = 60;
+
+pub fn clamp_poll_interval(interval: Duration) -> Duration {
+    interval.clamp(
+        Duration::from_secs(MIN_POLL_INTERVAL_SECS),
+        Duration::from_secs(MAX_POLL_INTERVAL_SECS),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub enum MonitorCommand {
     SelectConversation(Option<String>),
     SetFollowLatest(bool),
     SetPaused(bool),
+    SetPollInterval(Duration),
     RefreshNow,
     RefreshUsage(UsagePeriod),
     RefreshCustomizations,
@@ -40,6 +50,7 @@ pub struct MonitorSnapshot {
     pub analysis: Option<ConversationAnalysis>,
     pub follow_latest: bool,
     pub paused: bool,
+    pub poll_interval: Duration,
     pub last_updated_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub db_busy: bool,
@@ -58,6 +69,7 @@ impl Default for MonitorSnapshot {
             analysis: None,
             follow_latest: true,
             paused: false,
+            poll_interval: Duration::from_secs(2),
             last_updated_at: None,
             last_error: None,
             db_busy: false,
@@ -132,6 +144,7 @@ impl MonitorHandle {
     pub fn start(config: MonitorConfig) -> Self {
         let initial = MonitorSnapshot {
             follow_latest: config.follow_latest,
+            poll_interval: config.poll_interval,
             ..Default::default()
         };
         let snapshot = Arc::new(Mutex::new(initial));
@@ -288,6 +301,7 @@ fn run_poller(
 ) {
     let mut follow_latest = config.follow_latest;
     let mut paused = false;
+    let mut poll_interval = config.poll_interval;
     let mut selected_id: Option<String> = None;
     let mut cached_key: Option<AnalysisCacheKey> = None;
     let mut cached_analysis: Option<ConversationAnalysis> = None;
@@ -326,16 +340,13 @@ fn run_poller(
             break;
         }
         let wait_timeout = if !paused && pending_backfill {
-            config
-                .poll_interval
+            poll_interval
                 .saturating_sub(last_full_poll_at.elapsed())
                 .min(MODEL_BACKFILL_INTERVAL)
         } else if !paused {
-            config
-                .poll_interval
-                .saturating_sub(last_full_poll_at.elapsed())
+            poll_interval.saturating_sub(last_full_poll_at.elapsed())
         } else {
-            config.poll_interval
+            poll_interval
         };
         match rx.recv_timeout(wait_timeout) {
             Ok(PollerMsg::Public(MonitorCommand::Shutdown))
@@ -350,6 +361,7 @@ fn run_poller(
                         msg,
                         &mut follow_latest,
                         &mut paused,
+                        &mut poll_interval,
                         &mut selected_id,
                         &mut should_poll,
                         &mut force_reanalyze,
@@ -376,6 +388,7 @@ fn run_poller(
                             next_msg,
                             &mut follow_latest,
                             &mut paused,
+                            &mut poll_interval,
                             &mut selected_id,
                             &mut should_poll,
                             &mut force_reanalyze,
@@ -437,8 +450,7 @@ fn run_poller(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if !paused {
-                    if cached_index.is_none() || last_full_poll_at.elapsed() >= config.poll_interval
-                    {
+                    if cached_index.is_none() || last_full_poll_at.elapsed() >= poll_interval {
                         busy_this_poll.clear();
                         pending_backfill = perform_poll(
                             &config,
@@ -666,6 +678,7 @@ fn apply_poller_msg(
     msg: PollerMsg,
     follow_latest: &mut bool,
     paused: &mut bool,
+    poll_interval: &mut Duration,
     selected_id: &mut Option<String>,
     should_poll: &mut bool,
     force_reanalyze: &mut bool,
@@ -685,6 +698,7 @@ fn apply_poller_msg(
             cmd,
             follow_latest,
             paused,
+            poll_interval,
             selected_id,
             should_poll,
             force_reanalyze,
@@ -710,6 +724,7 @@ fn apply_command(
     cmd: MonitorCommand,
     follow_latest: &mut bool,
     paused: &mut bool,
+    poll_interval: &mut Duration,
     selected_id: &mut Option<String>,
     should_poll: &mut bool,
     force_reanalyze: &mut bool,
@@ -743,6 +758,18 @@ fn apply_command(
             update_paused_state(snapshot, *paused, *follow_latest, notify);
             if !*paused {
                 *should_poll = true;
+            }
+        }
+        MonitorCommand::SetPollInterval(interval) => {
+            let clamped = clamp_poll_interval(interval);
+            if *poll_interval != clamped {
+                *poll_interval = clamped;
+                if let Ok(mut guard) = snapshot.lock() {
+                    guard.poll_interval = clamped;
+                }
+                if let Some(cb) = notify {
+                    cb();
+                }
             }
         }
         MonitorCommand::RefreshNow => {

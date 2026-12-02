@@ -2633,3 +2633,92 @@ fn ctx_07_cache_hit_drop_detection() {
         );
     }
 }
+
+/// POLL-01: MonitorCommand::SetPollInterval clamps into 1s..=60s and preserves normal polling.
+#[test]
+fn poll_01_set_poll_interval_clamps_and_polls() {
+    use agy_core::monitor::{MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS, clamp_poll_interval};
+
+    assert_eq!(
+        clamp_poll_interval(Duration::ZERO),
+        Duration::from_secs(MIN_POLL_INTERVAL_SECS)
+    );
+    assert_eq!(
+        clamp_poll_interval(Duration::from_millis(500)),
+        Duration::from_secs(MIN_POLL_INTERVAL_SECS)
+    );
+    assert_eq!(
+        clamp_poll_interval(Duration::from_secs(15)),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        clamp_poll_interval(Duration::from_secs(120)),
+        Duration::from_secs(MAX_POLL_INTERVAL_SECS)
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let logs = gemini
+        .join("antigravity")
+        .join("brain")
+        .join("55555555-6666-7777-8888-999999999999")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-01T10:00:00Z\",\"content\":\"hi\"}\n",
+    )
+    .unwrap();
+
+    let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
+    cfg.poll_interval = Duration::from_secs(30);
+    let handle = MonitorHandle::start(cfg);
+
+    let wait_for_poll_interval = |expected: Duration| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if handle.snapshot().poll_interval == expected {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    // Wait for initial poll to finish.
+    let init_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < init_deadline && handle.index_reload_count() == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.index_reload_count() >= 1);
+
+    // Sub-second value clamps to 1s.
+    handle.send(MonitorCommand::SetPollInterval(Duration::from_millis(100)));
+    assert!(
+        wait_for_poll_interval(Duration::from_secs(1)),
+        "poll_interval should clamp up to 1s"
+    );
+
+    // Value above 60s clamps to 60s.
+    handle.send(MonitorCommand::SetPollInterval(Duration::from_secs(999)));
+    assert!(
+        wait_for_poll_interval(Duration::from_secs(60)),
+        "poll_interval should clamp down to 60s"
+    );
+
+    // Lowering back to 1s resumes normal periodic polling.
+    let before_reloads = handle.index_reload_count();
+    handle.send(MonitorCommand::SetPollInterval(Duration::from_secs(1)));
+    assert!(wait_for_poll_interval(Duration::from_secs(1)));
+
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < poll_deadline && handle.index_reload_count() <= before_reloads
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        handle.index_reload_count() > before_reloads,
+        "normal periodic polling must continue after SetPollInterval"
+    );
+}

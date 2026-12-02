@@ -152,8 +152,11 @@ version = "0.1.0"
 dependencies = [
  "agy-core",
  "chrono",
+ "dirs",
  "eframe",
  "egui_plot",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
