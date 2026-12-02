@@ -42,7 +42,7 @@ jobs:
           import subprocess
           import sys
 
-          DOC_ONLY_RE = re.compile(r"^(AGENTS\.md|README\.md|LICENSE(?:\.[^/]+)?|docs/.*\.md)$")
+          DOC_ONLY_RE = re.compile(r"^(AGENTS\.md|README\.md|LICENSE(?:\.[^/]+)?)$")
 
           def emit(val: bool) -> None:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
