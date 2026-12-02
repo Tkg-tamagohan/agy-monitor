@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,138 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use eframe::egui;
 use egui_plot::{Corner, HLine, Legend, Line, Plot, PlotPoints, Points, VLine};
 
+use crate::config::{
+    AlertConfig, AppConfig, ConfigLoadResult, MAX_DANGER_PERCENT, MAX_WARN_PERCENT,
+    MIN_DANGER_PERCENT, MIN_NORMAL_SIZE, MIN_WARN_PERCENT, sanitize_poll_interval_secs,
+    sanitize_sidebar_width, sanitize_window_pos, sanitize_window_size, save_config_to_path,
+};
 use crate::fonts::install_japanese_fonts;
 use crate::theme::{Palette, ThemeMode, apply_theme};
 use crate::usage_view::{UsageViewState, render_usage_phase2};
 
-const COMPACT_SIZE: egui::Vec2 = egui::vec2(380.0, 170.0);
-const DEFAULT_NORMAL_SIZE: egui::Vec2 = egui::vec2(1240.0, 820.0);
+pub(crate) const COMPACT_SIZE: egui::Vec2 = egui::vec2(380.0, 170.0);
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const ALERT_RECOVERY_HYSTERESIS_PCT: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) enum AlertLevel {
+    #[default]
+    None,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AlertState {
+    pub armed_level: AlertLevel,
+    pub last_compaction_count: Option<usize>,
+    pub compaction_alert_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlertEvaluation {
+    pub banner_level: AlertLevel,
+    pub token_limit_exceeded: bool,
+    pub compaction_notice_count: Option<usize>,
+    pub attention: Option<egui::UserAttentionType>,
+}
+
+pub(crate) fn evaluate_session_alert(
+    state: &mut AlertState,
+    used_percent: f64,
+    used_tokens: u64,
+    compaction_count: usize,
+    cfg: &AlertConfig,
+    window_focused: bool,
+) -> AlertEvaluation {
+    let token_exceeded = cfg
+        .token_limit_threshold
+        .is_some_and(|lim| lim > 0 && used_tokens >= lim);
+    let token_recovered = cfg
+        .token_limit_threshold
+        .is_none_or(|lim| lim == 0 || used_tokens <= lim.saturating_sub((lim / 20).max(1)));
+
+    let raw_level = if used_percent >= cfg.danger_percent || token_exceeded {
+        AlertLevel::Danger
+    } else if used_percent >= cfg.warn_percent {
+        AlertLevel::Warning
+    } else {
+        AlertLevel::None
+    };
+
+    let warn_recovery = (cfg.warn_percent - ALERT_RECOVERY_HYSTERESIS_PCT).max(0.0);
+    let danger_recovery = (cfg.danger_percent - ALERT_RECOVERY_HYSTERESIS_PCT).max(0.0);
+
+    let mut triggered_usage_level: Option<AlertLevel> = None;
+    match state.armed_level {
+        AlertLevel::None => {
+            if raw_level == AlertLevel::Danger {
+                state.armed_level = AlertLevel::Danger;
+                triggered_usage_level = Some(AlertLevel::Danger);
+            } else if raw_level == AlertLevel::Warning {
+                state.armed_level = AlertLevel::Warning;
+                triggered_usage_level = Some(AlertLevel::Warning);
+            }
+        }
+        AlertLevel::Warning => {
+            if raw_level == AlertLevel::Danger {
+                state.armed_level = AlertLevel::Danger;
+                triggered_usage_level = Some(AlertLevel::Danger);
+            } else if used_percent <= warn_recovery && token_recovered {
+                state.armed_level = AlertLevel::None;
+            }
+        }
+        AlertLevel::Danger => {
+            if used_percent <= warn_recovery && token_recovered {
+                state.armed_level = AlertLevel::None;
+            } else if used_percent <= danger_recovery && token_recovered {
+                state.armed_level = AlertLevel::Warning;
+            }
+        }
+    }
+
+    let mut triggered_compaction = false;
+    match state.last_compaction_count {
+        None => {
+            state.last_compaction_count = Some(compaction_count);
+        }
+        Some(prev) => {
+            if compaction_count > prev {
+                state.last_compaction_count = Some(compaction_count);
+                if cfg.compaction_alert {
+                    triggered_compaction = true;
+                    state.compaction_alert_count = Some(compaction_count);
+                }
+            } else if compaction_count < prev {
+                state.last_compaction_count = Some(compaction_count);
+            }
+        }
+    }
+    if !cfg.compaction_alert {
+        state.compaction_alert_count = None;
+    }
+
+    let raw_attention = if triggered_usage_level == Some(AlertLevel::Danger) {
+        Some(egui::UserAttentionType::Critical)
+    } else if triggered_usage_level == Some(AlertLevel::Warning) || triggered_compaction {
+        Some(egui::UserAttentionType::Informational)
+    } else {
+        None
+    };
+
+    let attention = if cfg.taskbar_flash && !window_focused {
+        raw_attention
+    } else {
+        None
+    };
+
+    AlertEvaluation {
+        banner_level: raw_level,
+        token_limit_exceeded: token_exceeded,
+        compaction_notice_count: state.compaction_alert_count,
+        attention,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainTab {
@@ -40,6 +167,18 @@ pub struct AgyMonitorApp {
     always_on_top: bool,
     compact_mode: bool,
     saved_normal_size: egui::Vec2,
+    saved_normal_pos: Option<egui::Pos2>,
+    sidebar_width: f32,
+    poll_interval_secs: u64,
+    alert_config: AlertConfig,
+    pinned_session_ids: Vec<String>,
+    alert_states: HashMap<String, AlertState>,
+    settings_open: bool,
+    config_path: Option<PathBuf>,
+    gemini_root: PathBuf,
+    autosave_suppressed: bool,
+    config_status_message: Option<String>,
+    config_dirty_since: Option<Instant>,
     project_filter: String,
     search_query: String,
     expanded_roots: HashSet<String>,
@@ -49,33 +188,160 @@ pub struct AgyMonitorApp {
 }
 
 impl AgyMonitorApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, paths: GeminiPaths) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        paths: GeminiPaths,
+        config_path: Option<PathBuf>,
+        loaded: ConfigLoadResult,
+    ) -> Self {
         install_japanese_fonts(&cc.egui_ctx);
-        let theme_mode = ThemeMode::Dark;
+        let mut app_cfg = loaded.config;
+        app_cfg.sanitize();
+        let theme_mode = app_cfg.theme_mode;
         apply_theme(&cc.egui_ctx, theme_mode);
 
+        let gemini_root = paths.gemini_dir.clone();
         let egui_ctx = cc.egui_ctx.clone();
-        let mut config = MonitorConfig::new(paths);
-        config.notify = Some(Arc::new(move || {
+        let mut monitor_cfg = MonitorConfig::new(paths);
+        monitor_cfg.poll_interval = Duration::from_secs(app_cfg.poll_interval_secs);
+        monitor_cfg.notify = Some(Arc::new(move || {
             egui_ctx.request_repaint();
         }));
-        let monitor = MonitorHandle::start(config);
+        let monitor = MonitorHandle::start(monitor_cfg);
 
         Self {
             monitor,
             main_tab: MainTab::Realtime,
             detail_tab: DetailTab::Steps,
-            steps_newest_first: true,
+            steps_newest_first: app_cfg.steps_newest_first,
             theme_mode,
-            always_on_top: false,
-            compact_mode: false,
-            saved_normal_size: DEFAULT_NORMAL_SIZE,
+            always_on_top: app_cfg.always_on_top,
+            compact_mode: app_cfg.compact_mode,
+            saved_normal_size: egui::vec2(
+                app_cfg.normal_window_size[0],
+                app_cfg.normal_window_size[1],
+            ),
+            saved_normal_pos: app_cfg.normal_window_pos.map(|[x, y]| egui::pos2(x, y)),
+            sidebar_width: app_cfg.sidebar_width,
+            poll_interval_secs: app_cfg.poll_interval_secs,
+            alert_config: app_cfg.alert_config,
+            pinned_session_ids: app_cfg.pinned_session_ids,
+            alert_states: HashMap::new(),
+            settings_open: false,
+            config_path,
+            gemini_root,
+            autosave_suppressed: loaded.autosave_suppressed,
+            config_status_message: loaded.status_message,
+            config_dirty_since: None,
             project_filter: String::new(),
             search_query: String::new(),
             expanded_roots: HashSet::new(),
             copied_until: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
+        }
+    }
+
+    pub(crate) fn to_app_config(&self) -> AppConfig {
+        let mut cfg = AppConfig {
+            schema_version: crate::config::CURRENT_SCHEMA_VERSION,
+            theme_mode: self.theme_mode,
+            always_on_top: self.always_on_top,
+            compact_mode: self.compact_mode,
+            normal_window_size: [self.saved_normal_size.x, self.saved_normal_size.y],
+            normal_window_pos: self.saved_normal_pos.map(|p| [p.x, p.y]),
+            sidebar_width: self.sidebar_width,
+            steps_newest_first: self.steps_newest_first,
+            poll_interval_secs: self.poll_interval_secs,
+            alert_config: self.alert_config.clone(),
+            pinned_session_ids: self.pinned_session_ids.clone(),
+        };
+        cfg.sanitize();
+        cfg
+    }
+
+    fn mark_config_dirty(&mut self) {
+        if !self.autosave_suppressed {
+            self.config_dirty_since = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn flush_config_save(&mut self) {
+        if self.autosave_suppressed {
+            self.config_dirty_since = None;
+            return;
+        }
+        self.config_dirty_since = None;
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        let cfg = self.to_app_config();
+        match save_config_to_path(path, &cfg, Some(&self.gemini_root)) {
+            Ok(()) => {
+                self.config_status_message = None;
+            }
+            Err(err) => {
+                self.config_status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    fn maybe_save_debounced(&mut self, ctx: &egui::Context) {
+        if self.autosave_suppressed {
+            return;
+        }
+        let Some(dirty_since) = self.config_dirty_since else {
+            return;
+        };
+        let elapsed = dirty_since.elapsed();
+        if elapsed >= CONFIG_SAVE_DEBOUNCE {
+            self.flush_config_save();
+        } else {
+            ctx.request_repaint_after(CONFIG_SAVE_DEBOUNCE - elapsed);
+        }
+    }
+
+    pub(crate) fn record_window_geometry(
+        &mut self,
+        inner_rect: Option<egui::Rect>,
+        outer_rect: Option<egui::Rect>,
+        maximized: bool,
+        minimized: bool,
+    ) {
+        if self.compact_mode || maximized || minimized {
+            return;
+        }
+        let mut changed = false;
+        if let Some(rect) = inner_rect {
+            let sz = rect.size();
+            if sz.x.is_finite()
+                && sz.y.is_finite()
+                && sz.x >= MIN_NORMAL_SIZE[0] - 1.0
+                && sz.y >= MIN_NORMAL_SIZE[1] - 1.0
+            {
+                let clamped = sanitize_window_size([sz.x, sz.y]);
+                let next = egui::vec2(clamped[0], clamped[1]);
+                if (next - self.saved_normal_size).length() > 1.0 {
+                    self.saved_normal_size = next;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rect) = outer_rect
+            && let Some([x, y]) = sanitize_window_pos(Some([rect.min.x, rect.min.y]))
+        {
+            let next = egui::pos2(x, y);
+            let pos_changed = match self.saved_normal_pos {
+                Some(prev) => (next - prev).length() > 1.0,
+                None => true,
+            };
+            if pos_changed {
+                self.saved_normal_pos = Some(next);
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_config_dirty();
         }
     }
 
@@ -87,26 +353,42 @@ impl AgyMonitorApp {
             egui::WindowLevel::Normal
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        self.mark_config_dirty();
     }
 
     fn toggle_compact_mode(&mut self, ctx: &egui::Context) {
         if !self.compact_mode {
-            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let (inner_rect, maximized, minimized) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.inner_rect,
+                    vp.maximized.unwrap_or(false),
+                    vp.minimized.unwrap_or(false),
+                )
+            });
+            if !maximized
+                && !minimized
+                && let Some(rect) = inner_rect
+            {
                 let sz = rect.size();
-                if sz.x >= 420.0 && sz.y >= 240.0 {
-                    self.saved_normal_size = sz;
+                if sz.x >= MIN_NORMAL_SIZE[0] - 1.0 && sz.y >= MIN_NORMAL_SIZE[1] - 1.0 {
+                    let clamped = sanitize_window_size([sz.x, sz.y]);
+                    self.saved_normal_size = egui::vec2(clamped[0], clamped[1]);
                 }
             }
             self.compact_mode = true;
+            self.settings_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(COMPACT_SIZE));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(COMPACT_SIZE));
         } else {
             self.compact_mode = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                760.0, 520.0,
+                MIN_NORMAL_SIZE[0],
+                MIN_NORMAL_SIZE[1],
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.saved_normal_size));
         }
+        self.mark_config_dirty();
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -115,13 +397,76 @@ impl AgyMonitorApp {
             ThemeMode::Light => ThemeMode::Dark,
         };
         apply_theme(ctx, self.theme_mode);
+        self.mark_config_dirty();
+    }
+
+    pub(crate) fn run_logic_pass(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+    ) -> Option<AlertEvaluation> {
+        let eval = self.evaluate_current_alert(ctx, snap);
+        self.maybe_save_debounced(ctx);
+        eval
+    }
+
+    fn evaluate_current_alert(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &MonitorSnapshot,
+    ) -> Option<AlertEvaluation> {
+        let analysis = snap.analysis.as_ref()?;
+        let (focused, minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
+        });
+        let window_focused = focused && !minimized;
+        let state = self
+            .alert_states
+            .entry(analysis.conversation_id.clone())
+            .or_default();
+        let eval = evaluate_session_alert(
+            state,
+            analysis.used_percent,
+            analysis.used_tokens,
+            analysis.compactions.len(),
+            &self.alert_config,
+            window_focused,
+        );
+        if let Some(attention) = eval.attention {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(attention));
+        }
+        Some(eval)
     }
 }
 
 impl eframe::App for AgyMonitorApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let snap = self.monitor.snapshot();
+        let _ = self.run_logic_pass(ctx, &snap);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let (inner_rect, outer_rect, maximized, minimized) = ui.ctx().input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+            )
+        });
+        self.record_window_geometry(inner_rect, outer_rect, maximized, minimized);
+
         let snap = self.monitor.snapshot();
         self.render_ui(ui, &snap);
+        self.maybe_save_debounced(ui.ctx());
+    }
+
+    fn on_exit(&mut self) {
+        if !self.autosave_suppressed && self.config_dirty_since.is_some() {
+            self.flush_config_save();
+        }
     }
 }
 
@@ -129,9 +474,10 @@ impl AgyMonitorApp {
     fn render_ui(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot) {
         let ctx = ui.ctx().clone();
         let palette = Palette::for_mode(self.theme_mode);
+        let alert_eval = self.evaluate_current_alert(&ctx, snap);
 
         if self.compact_mode {
-            self.render_compact_hud(ui, &ctx, snap, &palette);
+            self.render_compact_hud(ui, &ctx, snap, &palette, alert_eval);
             return;
         }
 
@@ -166,8 +512,162 @@ impl AgyMonitorApp {
             }
             MainTab::Realtime => {
                 self.render_sidebar(ui, snap, &palette);
-                self.render_main_pane(ui, &ctx, snap, &palette);
+                self.render_main_pane(ui, &ctx, snap, &palette, alert_eval);
             }
+        }
+
+        if self.settings_open {
+            self.render_settings_window(&ctx, &palette);
+        }
+    }
+
+    fn render_settings_window(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let mut open = self.settings_open;
+        let mut changed = false;
+        let mut poll_changed = false;
+
+        egui::Window::new("設定")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("監視間隔")
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("ポーリング間隔:");
+                    let mut secs = self.poll_interval_secs;
+                    let resp = ui.add(egui::DragValue::new(&mut secs).range(1..=60).suffix(" 秒"));
+                    if resp.changed() {
+                        let clamped = sanitize_poll_interval_secs(secs);
+                        if clamped != self.poll_interval_secs {
+                            self.poll_interval_secs = clamped;
+                            poll_changed = true;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.label(
+                    egui::RichText::new("コンテキスト逼迫アラート")
+                        .strong()
+                        .color(palette.text_primary),
+                );
+
+                ui.horizontal(|ui| {
+                    ui.label("警告しきい値:");
+                    let mut warn = self.alert_config.warn_percent;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut warn)
+                                .range(MIN_WARN_PERCENT..=MAX_WARN_PERCENT)
+                                .speed(0.5)
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.alert_config.warn_percent = warn;
+                        self.alert_config.sanitize();
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("危険しきい値:");
+                    let mut danger = self.alert_config.danger_percent;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut danger)
+                                .range(MIN_DANGER_PERCENT..=MAX_DANGER_PERCENT)
+                                .speed(0.5)
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.alert_config.danger_percent = danger;
+                        self.alert_config.sanitize();
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    let mut limit_enabled = self.alert_config.token_limit_threshold.is_some();
+                    if ui
+                        .checkbox(&mut limit_enabled, "任意トークン上限")
+                        .changed()
+                    {
+                        self.alert_config.token_limit_threshold =
+                            if limit_enabled { Some(150_000) } else { None };
+                        changed = true;
+                    }
+                    if let Some(mut tok_limit) = self.alert_config.token_limit_threshold
+                        && ui
+                            .add(
+                                egui::DragValue::new(&mut tok_limit)
+                                    .range(1_000..=10_000_000)
+                                    .speed(1_000)
+                                    .suffix(" tok"),
+                            )
+                            .changed()
+                    {
+                        self.alert_config.token_limit_threshold = Some(tok_limit);
+                        self.alert_config.sanitize();
+                        changed = true;
+                    }
+                });
+
+                if ui
+                    .checkbox(
+                        &mut self.alert_config.compaction_alert,
+                        "Compaction アラート",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut self.alert_config.taskbar_flash,
+                        "非フォーカス時にタスクバー点滅",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if self.autosave_suppressed {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "未知の設定バージョンを検出したため自動保存を抑止中です",
+                        )
+                        .small()
+                        .color(palette.warn),
+                    );
+                }
+                if let Some(msg) = &self.config_status_message {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(msg).small().color(palette.warn));
+                }
+            });
+
+        self.settings_open = open;
+        if poll_changed {
+            self.monitor
+                .send(MonitorCommand::SetPollInterval(Duration::from_secs(
+                    self.poll_interval_secs,
+                )));
+        }
+        if changed {
+            self.mark_config_dirty();
         }
     }
 
@@ -220,6 +720,10 @@ impl AgyMonitorApp {
                     self.toggle_theme(ctx);
                 }
 
+                if ui.selectable_label(self.settings_open, "設定").clicked() {
+                    self.settings_open = !self.settings_open;
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ts) = snap.last_updated_at {
                         let local_ts: DateTime<Local> = ts.with_timezone(&Local);
@@ -236,6 +740,10 @@ impl AgyMonitorApp {
                                 .strong(),
                         );
                     }
+                    if let Some(msg) = &self.config_status_message {
+                        ui.label(egui::RichText::new("設定注意").color(palette.warn).small())
+                            .on_hover_text(msg);
+                    }
                     if let Some(err) = &snap.last_error {
                         ui.label(egui::RichText::new(err).color(palette.danger).small());
                     }
@@ -246,9 +754,9 @@ impl AgyMonitorApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot, palette: &Palette) {
-        egui::Panel::left("session_sidebar")
+        let resp = egui::Panel::left("session_sidebar")
             .resizable(true)
-            .default_size(290.0)
+            .default_size(self.sidebar_width)
             .min_size(220.0)
             .max_size(460.0)
             .show(ui, |ui| {
@@ -520,6 +1028,11 @@ impl AgyMonitorApp {
                         }
                     });
             });
+        let actual_width = sanitize_sidebar_width(resp.response.rect.width());
+        if (actual_width - self.sidebar_width).abs() > 1.0 {
+            self.sidebar_width = actual_width;
+            self.mark_config_dirty();
+        }
     }
 
     fn render_main_pane(
@@ -528,6 +1041,7 @@ impl AgyMonitorApp {
         ctx: &egui::Context,
         snap: &MonitorSnapshot,
         palette: &Palette,
+        alert_eval: Option<AlertEvaluation>,
     ) {
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(analysis) = snap.analysis.as_ref() else {
@@ -557,7 +1071,7 @@ impl AgyMonitorApp {
             };
 
             let render_monitor_section = |ui: &mut egui::Ui, app: &mut Self| {
-                app.render_session_header(ctx, ui, title, summary, analysis, palette);
+                app.render_session_header(ctx, ui, title, summary, analysis, palette, alert_eval);
                 ui.add_space(8.0);
                 app.render_kpi_cards(ui, analysis, palette);
                 ui.add_space(8.0);
@@ -592,6 +1106,7 @@ impl AgyMonitorApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_session_header(
         &mut self,
         ctx: &egui::Context,
@@ -600,6 +1115,7 @@ impl AgyMonitorApp {
         summary: Option<&SessionSummary>,
         analysis: &ConversationAnalysis,
         palette: &Palette,
+        alert_eval: Option<AlertEvaluation>,
     ) {
         ui.horizontal_wrapped(|ui| {
             ui.heading(title);
@@ -694,6 +1210,73 @@ impl AgyMonitorApp {
                 }
             });
         });
+
+        if let Some(eval) = alert_eval
+            && (eval.banner_level != AlertLevel::None || eval.compaction_notice_count.is_some())
+        {
+            ui.add_space(4.0);
+            let banner_color = if eval.banner_level == AlertLevel::Danger {
+                palette.danger
+            } else {
+                palette.warn
+            };
+            let mut parts: Vec<String> = Vec::new();
+            match eval.banner_level {
+                AlertLevel::Danger => {
+                    if eval.token_limit_exceeded
+                        && let Some(lim) = self.alert_config.token_limit_threshold
+                    {
+                        parts.push(format!(
+                            "危険: トークン上限超過 ({} / {})",
+                            format_tokens(analysis.used_tokens),
+                            format_tokens(lim)
+                        ));
+                    } else {
+                        parts.push(format!(
+                            "危険: コンテキスト使用率 {:.1}% (しきい値 {:.0}%)",
+                            analysis.used_percent, self.alert_config.danger_percent
+                        ));
+                    }
+                }
+                AlertLevel::Warning => {
+                    parts.push(format!(
+                        "警告: コンテキスト使用率 {:.1}% (しきい値 {:.0}%)",
+                        analysis.used_percent, self.alert_config.warn_percent
+                    ));
+                }
+                AlertLevel::None => {}
+            }
+            if let Some(count) = eval.compaction_notice_count {
+                parts.push(format!("Compaction 発生 ({count}回)"));
+            }
+            egui::Frame::new()
+                .fill(palette.bg_card)
+                .stroke(egui::Stroke::new(1.5, banner_color))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(parts.join("  |  "))
+                                .color(banner_color)
+                                .strong(),
+                        );
+                        if eval.compaction_notice_count.is_some() {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("閉じる").clicked()
+                                        && let Some(st) =
+                                            self.alert_states.get_mut(&analysis.conversation_id)
+                                    {
+                                        st.compaction_alert_count = None;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+        }
     }
 
     fn render_kpi_cards(
@@ -714,14 +1297,25 @@ impl AgyMonitorApp {
                         .small()
                         .color(palette.text_muted),
                 );
-                let col = palette.usage_color(analysis.used_percent);
+                let col = palette.usage_color_with_thresholds(
+                    analysis.used_percent,
+                    self.alert_config.warn_percent,
+                    self.alert_config.danger_percent,
+                );
                 ui.label(
                     egui::RichText::new(format!("{:.1}%", analysis.used_percent))
                         .size(22.0)
                         .strong()
                         .color(col),
                 );
-                draw_threshold_bar(ui, analysis.used_percent, palette, 10.0);
+                draw_threshold_bar(
+                    ui,
+                    analysis.used_percent,
+                    self.alert_config.warn_percent,
+                    self.alert_config.danger_percent,
+                    palette,
+                    10.0,
+                );
                 ui.label(
                     egui::RichText::new(format!(
                         "{} / {}",
@@ -1053,8 +1647,11 @@ impl AgyMonitorApp {
             );
             if self.detail_tab == DetailTab::Steps {
                 ui.separator();
-                ui.selectable_value(&mut self.steps_newest_first, true, "最新順");
-                ui.selectable_value(&mut self.steps_newest_first, false, "昇順");
+                let r1 = ui.selectable_value(&mut self.steps_newest_first, true, "最新順");
+                let r2 = ui.selectable_value(&mut self.steps_newest_first, false, "昇順");
+                if r1.changed() || r2.changed() {
+                    self.mark_config_dirty();
+                }
                 let total_steps = analysis.step_summaries.len();
                 if total_steps > 200 {
                     let cap_note = if self.steps_newest_first {
@@ -1285,8 +1882,19 @@ impl AgyMonitorApp {
         ctx: &egui::Context,
         snap: &MonitorSnapshot,
         palette: &Palette,
+        alert_eval: Option<AlertEvaluation>,
     ) {
-        egui::CentralPanel::default().show(ui, |ui| {
+        let alert_stroke_color = alert_eval.and_then(|eval| match eval.banner_level {
+            AlertLevel::Danger => Some(palette.danger),
+            AlertLevel::Warning => Some(palette.warn),
+            AlertLevel::None if eval.compaction_notice_count.is_some() => Some(palette.warn),
+            AlertLevel::None => None,
+        });
+        let mut frame = egui::Frame::central_panel(ui.style());
+        if let Some(stroke_col) = alert_stroke_color {
+            frame = frame.stroke(egui::Stroke::new(2.0, stroke_col));
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             let summary = snap
                 .selected_id
                 .as_ref()
@@ -1325,12 +1933,23 @@ impl AgyMonitorApp {
 
             ui.add_space(6.0);
 
-            // Row 2: Context usage bar + token counts
+            // Row 2: Context usage bar + token counts + compact alert badge
             if let Some(a) = &snap.analysis {
-                draw_threshold_bar(ui, a.used_percent, palette, 14.0);
+                draw_threshold_bar(
+                    ui,
+                    a.used_percent,
+                    self.alert_config.warn_percent,
+                    self.alert_config.danger_percent,
+                    palette,
+                    14.0,
+                );
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let col = palette.usage_color(a.used_percent);
+                    let col = palette.usage_color_with_thresholds(
+                        a.used_percent,
+                        self.alert_config.warn_percent,
+                        self.alert_config.danger_percent,
+                    );
                     ui.label(
                         egui::RichText::new(format!("{:.1}%", a.used_percent))
                             .strong()
@@ -1345,6 +1964,26 @@ impl AgyMonitorApp {
                         .monospace()
                         .color(palette.text_muted),
                     );
+                    if let Some(eval) = alert_eval {
+                        let badge = match eval.banner_level {
+                            AlertLevel::Danger => Some(("危険", palette.danger)),
+                            AlertLevel::Warning => Some(("警告", palette.warn)),
+                            AlertLevel::None if eval.compaction_notice_count.is_some() => {
+                                Some(("圧縮発生", palette.warn))
+                            }
+                            AlertLevel::None => None,
+                        };
+                        if let Some((text, badge_col)) = badge {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(text).small().strong().color(badge_col),
+                                    );
+                                },
+                            );
+                        }
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -1406,7 +2045,14 @@ fn kpi_frame(
         });
 }
 
-fn draw_threshold_bar(ui: &mut egui::Ui, used_percent: f64, palette: &Palette, height: f32) {
+fn draw_threshold_bar(
+    ui: &mut egui::Ui,
+    used_percent: f64,
+    warn_percent: f64,
+    danger_percent: f64,
+    palette: &Palette,
+    height: f32,
+) {
     let w = ui.available_width().max(40.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height), egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -1414,10 +2060,17 @@ fn draw_threshold_bar(ui: &mut egui::Ui, used_percent: f64, palette: &Palette, h
 
     let frac = (used_percent / 100.0).clamp(0.0, 1.0) as f32;
     let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(w * frac, height));
-    painter.rect_filled(fill_rect, 3.0, palette.usage_color(used_percent));
+    painter.rect_filled(
+        fill_rect,
+        3.0,
+        palette.usage_color_with_thresholds(used_percent, warn_percent, danger_percent),
+    );
 
-    // 70% and 85% threshold tick lines
-    for pct in [0.70_f32, 0.85_f32] {
+    // Configured warn and danger threshold tick lines
+    for pct in [
+        (warn_percent / 100.0).clamp(0.0, 1.0) as f32,
+        (danger_percent / 100.0).clamp(0.0, 1.0) as f32,
+    ] {
         let tx = rect.left() + w * pct;
         painter.line_segment(
             [egui::pos2(tx, rect.top()), egui::pos2(tx, rect.bottom())],
@@ -1745,6 +2398,7 @@ mod tests {
             analysis: Some(analysis),
             follow_latest: true,
             paused: false,
+            poll_interval: Duration::from_secs(2),
             last_updated_at: Some(Utc::now()),
             last_error: None,
             db_busy: false,
@@ -1759,6 +2413,7 @@ mod tests {
     fn make_test_app() -> (TempDir, AgyMonitorApp) {
         let tmp = TempDir::new().unwrap();
         let paths = GeminiPaths::from_gemini_dir(tmp.path());
+        let gemini_root = paths.gemini_dir.clone();
         let mut config = MonitorConfig::new(paths);
         config.poll_interval = Duration::from_secs(60);
         let monitor = MonitorHandle::start(config);
@@ -1770,7 +2425,22 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
-            saved_normal_size: DEFAULT_NORMAL_SIZE,
+            saved_normal_size: egui::vec2(
+                crate::config::DEFAULT_NORMAL_SIZE[0],
+                crate::config::DEFAULT_NORMAL_SIZE[1],
+            ),
+            saved_normal_pos: None,
+            sidebar_width: crate::config::DEFAULT_SIDEBAR_WIDTH,
+            poll_interval_secs: crate::config::DEFAULT_POLL_INTERVAL_SECS,
+            alert_config: AlertConfig::default(),
+            pinned_session_ids: Vec::new(),
+            alert_states: HashMap::new(),
+            settings_open: false,
+            config_path: None,
+            gemini_root,
+            autosave_suppressed: false,
+            config_status_message: None,
+            config_dirty_since: None,
             project_filter: String::new(),
             search_query: String::new(),
             expanded_roots: HashSet::new(),
@@ -2671,6 +3341,7 @@ mod tests {
         .unwrap();
 
         let paths = GeminiPaths::from_gemini_dir(tmp.path());
+        let gemini_root = paths.gemini_dir.clone();
         let mut config = MonitorConfig::new(paths);
         config.poll_interval = Duration::from_secs(60);
         let monitor = MonitorHandle::start(config);
@@ -2682,7 +3353,22 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
-            saved_normal_size: DEFAULT_NORMAL_SIZE,
+            saved_normal_size: egui::vec2(
+                crate::config::DEFAULT_NORMAL_SIZE[0],
+                crate::config::DEFAULT_NORMAL_SIZE[1],
+            ),
+            saved_normal_pos: None,
+            sidebar_width: crate::config::DEFAULT_SIDEBAR_WIDTH,
+            poll_interval_secs: crate::config::DEFAULT_POLL_INTERVAL_SECS,
+            alert_config: AlertConfig::default(),
+            pinned_session_ids: Vec::new(),
+            alert_states: HashMap::new(),
+            settings_open: false,
+            config_path: None,
+            gemini_root,
+            autosave_suppressed: false,
+            config_status_message: None,
+            config_dirty_since: None,
             project_filter: String::new(),
             search_query: String::new(),
             expanded_roots: HashSet::new(),
@@ -3043,5 +3729,310 @@ mod tests {
                 .any(|(t, _, _)| t == "未登録 ID: 99999"),
             "unregistered ID badge must still render when pbtxt fallback model_id is present"
         );
+    }
+
+    /// CFG-06: Compact HUD geometry does not overwrite normal_window_size, and autosave_suppressed protects future schema files.
+    #[test]
+    fn gui_11_compact_hud_protects_normal_window_size_and_future_schema() {
+        let (_tmp, mut app) = make_test_app();
+        app.saved_normal_size = egui::vec2(1100.0, 760.0);
+        app.compact_mode = true;
+
+        // Simulate viewport reporting 380x170 while in compact mode.
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(egui::Pos2::ZERO, COMPACT_SIZE)),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(50.0, 50.0),
+                COMPACT_SIZE,
+            )),
+            false,
+            false,
+        );
+        assert_eq!(app.saved_normal_size, egui::vec2(1100.0, 760.0));
+        assert_eq!(app.to_app_config().normal_window_size, [1100.0, 760.0]);
+
+        // When returning to normal mode, valid normal size updates saved_normal_size.
+        app.compact_mode = false;
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 840.0),
+            )),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(100.0, 60.0),
+                egui::vec2(1280.0, 840.0),
+            )),
+            false,
+            false,
+        );
+        assert_eq!(app.saved_normal_size, egui::vec2(1280.0, 840.0));
+        assert_eq!(app.saved_normal_pos, Some(egui::pos2(100.0, 60.0)));
+
+        // Maximized and minimized viewports must NOT overwrite saved normal size or position.
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1040.0),
+            )),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1040.0),
+            )),
+            true,
+            false,
+        );
+        app.record_window_geometry(
+            Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            Some(egui::Rect::from_min_size(
+                egui::pos2(-32000.0, -32000.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            false,
+            true,
+        );
+        assert_eq!(app.saved_normal_size, egui::vec2(1280.0, 840.0));
+        assert_eq!(app.saved_normal_pos, Some(egui::pos2(100.0, 60.0)));
+
+        // When autosave_suppressed is true, flush_config_save must NOT overwrite a v2 file on disk.
+        let cfg_dir = TempDir::new().unwrap();
+        let cfg_path = cfg_dir.path().join("config.json");
+        let future_json = r#"{"schema_version": 2, "future": true}"#;
+        std::fs::write(&cfg_path, future_json).unwrap();
+        app.config_path = Some(cfg_path.clone());
+        app.autosave_suppressed = true;
+        app.flush_config_save();
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), future_json);
+    }
+
+    /// ALT-01: Alert level transitions, 5pt hysteresis recovery, escalation, and token limit threshold.
+    #[test]
+    fn gui_12_alert_transitions_hysteresis_and_escalation() {
+        let cfg = AlertConfig {
+            warn_percent: 70.0,
+            danger_percent: 85.0,
+            token_limit_threshold: None,
+            compaction_alert: true,
+            taskbar_flash: true,
+        };
+        let mut st = AlertState::default();
+
+        // Below warn -> no alert.
+        let e = evaluate_session_alert(&mut st, 60.0, 60_000, 0, &cfg, false);
+        assert_eq!(e.banner_level, AlertLevel::None);
+        assert_eq!(e.attention, None);
+
+        // Normal -> Warning fires Informational.
+        let e = evaluate_session_alert(&mut st, 70.0, 70_000, 0, &cfg, false);
+        assert_eq!(e.banner_level, AlertLevel::Warning);
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Informational));
+
+        // Consecutive frame in Warning -> no re-flash.
+        let e = evaluate_session_alert(&mut st, 72.0, 72_000, 0, &cfg, false);
+        assert_eq!(e.banner_level, AlertLevel::Warning);
+        assert_eq!(e.attention, None);
+
+        // Escalation Warning -> Danger fires Critical.
+        let e = evaluate_session_alert(&mut st, 85.0, 85_000, 0, &cfg, false);
+        assert_eq!(e.banner_level, AlertLevel::Danger);
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Critical));
+
+        // Consecutive frame in Danger -> no re-flash.
+        let e = evaluate_session_alert(&mut st, 90.0, 90_000, 0, &cfg, false);
+        assert_eq!(e.banner_level, AlertLevel::Danger);
+        assert_eq!(e.attention, None);
+
+        // Drop only 3pt below Danger (82%) -> stays armed at Danger, so rising to 86% does NOT re-flash.
+        let _ = evaluate_session_alert(&mut st, 82.0, 82_000, 0, &cfg, false);
+        let e = evaluate_session_alert(&mut st, 86.0, 86_000, 0, &cfg, false);
+        assert_eq!(e.attention, None);
+
+        // Drop 5pt below Danger (80%) -> disarms Danger to Warning; rising back to 85% fires Critical.
+        let e = evaluate_session_alert(&mut st, 80.0, 80_000, 0, &cfg, false);
+        assert_eq!(e.attention, None);
+        let e = evaluate_session_alert(&mut st, 85.0, 85_000, 0, &cfg, false);
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Critical));
+
+        // Drop 5pt below Warning (65%) -> disarms to None; rising back to 70% fires Informational.
+        let e = evaluate_session_alert(&mut st, 65.0, 65_000, 0, &cfg, false);
+        assert_eq!(e.attention, None);
+        let e = evaluate_session_alert(&mut st, 70.0, 70_000, 0, &cfg, false);
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Informational));
+
+        // Optional token limit threshold exceedance fires Critical even when percent < warn.
+        let mut cfg_tok = cfg.clone();
+        cfg_tok.token_limit_threshold = Some(100_000);
+        let mut st_tok = AlertState::default();
+        let e = evaluate_session_alert(&mut st_tok, 40.0, 100_000, 0, &cfg_tok, false);
+        assert_eq!(e.banner_level, AlertLevel::Danger);
+        assert!(e.token_limit_exceeded);
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Critical));
+    }
+
+    /// ALT-02: Compaction alert, focused-window flash suppression, and per-session state isolation.
+    #[test]
+    fn gui_13_alert_compaction_focus_suppression_and_session_isolation() {
+        let cfg = AlertConfig::default();
+        let mut states: HashMap<String, AlertState> = HashMap::new();
+
+        // Session A initial observation with 1 historical compaction must NOT fire stale alert.
+        let e = evaluate_session_alert(
+            states.entry("sess-a".to_string()).or_default(),
+            40.0,
+            40_000,
+            1,
+            &cfg,
+            false,
+        );
+        assert_eq!(e.attention, None);
+        assert_eq!(e.compaction_notice_count, None);
+
+        // Session A compaction count increases 1 -> 2 while unfocused -> Informational.
+        let e = evaluate_session_alert(
+            states.entry("sess-a".to_string()).or_default(),
+            40.0,
+            40_000,
+            2,
+            &cfg,
+            false,
+        );
+        assert_eq!(e.attention, Some(egui::UserAttentionType::Informational));
+        assert_eq!(e.compaction_notice_count, Some(2));
+
+        // Same compaction count on next frame -> no attention.
+        let e = evaluate_session_alert(
+            states.entry("sess-a".to_string()).or_default(),
+            40.0,
+            40_000,
+            2,
+            &cfg,
+            false,
+        );
+        assert_eq!(e.attention, None);
+
+        // While window is focused, Danger escalation and new Compaction suppress taskbar attention
+        // while still updating banner state.
+        let e = evaluate_session_alert(
+            states.entry("sess-a".to_string()).or_default(),
+            90.0,
+            90_000,
+            3,
+            &cfg,
+            true,
+        );
+        assert_eq!(e.banner_level, AlertLevel::Danger);
+        assert_eq!(e.compaction_notice_count, Some(3));
+        assert_eq!(e.attention, None);
+
+        // Switch to Session B (independent state) -> triggers Warning while unfocused.
+        let e_b = evaluate_session_alert(
+            states.entry("sess-b".to_string()).or_default(),
+            75.0,
+            75_000,
+            0,
+            &cfg,
+            false,
+        );
+        assert_eq!(e_b.banner_level, AlertLevel::Warning);
+        assert_eq!(e_b.attention, Some(egui::UserAttentionType::Informational));
+
+        // Switch back to Session A (still at 90%) -> state was preserved, no duplicate flash.
+        let e_a_back = evaluate_session_alert(
+            states.entry("sess-a".to_string()).or_default(),
+            90.0,
+            90_000,
+            3,
+            &cfg,
+            false,
+        );
+        assert_eq!(e_a_back.banner_level, AlertLevel::Danger);
+        assert_eq!(e_a_back.attention, None);
+    }
+
+    /// ALT-03: Compact HUD with Danger alert badge and border stays within 380x170.
+    #[test]
+    fn gui_14_compact_hud_with_danger_alert_stays_within_380x170() {
+        let (_tmp, mut app) = make_test_app();
+        app.compact_mode = true;
+        let mut snap = sample_snapshot();
+        if let Some(a) = snap.analysis.as_mut() {
+            a.used_percent = 92.0;
+            a.used_tokens = 184_000;
+        }
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, COMPACT_SIZE)),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(raw.clone(), |ui| app.render_ui(ui, &snap));
+        first.textures_delta.clear();
+        let mut used = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.render_ui(ui, &snap);
+            used = ui.min_rect();
+        });
+        out.textures_delta.clear();
+        assert!(used.right() <= COMPACT_SIZE.x + 1.0);
+        assert!(used.bottom() <= COMPACT_SIZE.y + 1.0);
+        let texts = collect_rendered_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|(t, _, _)| t == "危険"),
+            "compact HUD must display danger alert badge"
+        );
+    }
+
+    /// ALT-04: Minimized logic-only pass emits RequestUserAttention without UI rendering,
+    /// and low warn threshold (5% / <5%) remains recoverable at 0%.
+    #[test]
+    fn gui_15_minimized_logic_pass_emits_user_attention_and_low_warn_recovers() {
+        let (_tmp, mut app) = make_test_app();
+        let mut snap = sample_snapshot();
+        if let Some(a) = snap.analysis.as_mut() {
+            a.used_percent = 90.0;
+            a.used_tokens = 180_000;
+        }
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.minimized = Some(true);
+            vp.focused = Some(false);
+        }
+
+        let logic_out = ctx.run_logic(&raw, |ctx| {
+            let _ = app.run_logic_pass(ctx, &snap);
+        });
+        let cmds = logic_out
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical)
+            )),
+            "minimized logic pass must emit RequestUserAttention(Critical)"
+        );
+
+        // Low warn threshold (5%) recovers at 0% and re-triggers on next exceedance.
+        let cfg = AlertConfig {
+            warn_percent: 5.0,
+            danger_percent: 10.0,
+            token_limit_threshold: None,
+            compaction_alert: true,
+            taskbar_flash: true,
+        };
+        let mut st = AlertState::default();
+        let e1 = evaluate_session_alert(&mut st, 5.5, 5_500, 0, &cfg, false);
+        assert_eq!(e1.attention, Some(egui::UserAttentionType::Informational));
+        let e_recover = evaluate_session_alert(&mut st, 0.0, 0, 0, &cfg, false);
+        assert_eq!(e_recover.attention, None);
+        let e2 = evaluate_session_alert(&mut st, 5.2, 5_200, 0, &cfg, false);
+        assert_eq!(e2.attention, Some(egui::UserAttentionType::Informational));
     }
 }

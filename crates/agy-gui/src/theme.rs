@@ -1,6 +1,8 @@
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     Dark,
     Light,
@@ -74,10 +76,20 @@ impl Palette {
         }
     }
 
+    #[allow(dead_code)]
     pub fn usage_color(&self, used_percent: f64) -> egui::Color32 {
-        if used_percent >= 85.0 {
+        self.usage_color_with_thresholds(used_percent, 70.0, 85.0)
+    }
+
+    pub fn usage_color_with_thresholds(
+        &self,
+        used_percent: f64,
+        warn_percent: f64,
+        danger_percent: f64,
+    ) -> egui::Color32 {
+        if used_percent >= danger_percent {
             self.danger
-        } else if used_percent >= 70.0 {
+        } else if used_percent >= warn_percent {
             self.warn
         } else {
             self.ok
