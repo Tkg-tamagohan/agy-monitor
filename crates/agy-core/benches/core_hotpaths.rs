@@ -610,11 +610,11 @@ fn bench_monitor_snapshot_clone(c: &mut Criterion) {
     let customizations = scan_customizations(&cust_paths);
 
     let snapshot = MonitorSnapshot {
-        index,
+        index: std::sync::Arc::new(index),
         selected_id: Some(conv_id),
-        analysis: Some(analysis),
-        usage_report: Some(usage_report),
-        customizations: Some(customizations),
+        analysis: Some(std::sync::Arc::new(analysis)),
+        usage_report: Some(std::sync::Arc::new(usage_report)),
+        customizations: Some(std::sync::Arc::new(customizations)),
         ..MonitorSnapshot::default()
     };
 

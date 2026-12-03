@@ -258,16 +258,21 @@ pub fn aggregate_usage_at(
         add_breakdown(&mut surface_map, surface_label, surface_label, &metrics);
 
         for tool in &metrics.tools {
-            let entry =
-                tool_map
-                    .entry(tool.tool_name.clone())
-                    .or_insert_with(|| AggregatedToolUsage {
+            if let Some(entry) = tool_map.get_mut(&tool.tool_name) {
+                entry.call_count = entry.call_count.saturating_add(tool.call_count);
+                entry.session_count = entry.session_count.saturating_add(1);
+                entry.total_tokens = entry.total_tokens.saturating_add(tool.total_tokens);
+            } else {
+                tool_map.insert(
+                    tool.tool_name.clone(),
+                    AggregatedToolUsage {
                         tool_name: tool.tool_name.clone(),
-                        ..Default::default()
-                    });
-            entry.call_count = entry.call_count.saturating_add(tool.call_count);
-            entry.session_count = entry.session_count.saturating_add(1);
-            entry.total_tokens = entry.total_tokens.saturating_add(tool.total_tokens);
+                        call_count: tool.call_count,
+                        session_count: 1,
+                        total_tokens: tool.total_tokens,
+                    },
+                );
+            }
         }
 
         let title = if !summary.display_title.trim().is_empty() {
@@ -544,20 +549,28 @@ fn add_breakdown(
     label: &str,
     metrics: &SessionUsageMetrics,
 ) {
-    let row = map
-        .entry(key.to_string())
-        .or_insert_with(|| UsageBreakdownRow {
-            key: key.to_string(),
-            label: label.to_string(),
-            ..Default::default()
-        });
-    row.session_count += 1;
-    row.input_tokens = row.input_tokens.saturating_add(metrics.input_tokens);
-    row.cached_tokens = row.cached_tokens.saturating_add(metrics.cached_tokens);
-    row.output_tokens = row.output_tokens.saturating_add(metrics.output_tokens);
-    row.compaction_count = row
-        .compaction_count
-        .saturating_add(metrics.compaction_count);
+    if let Some(row) = map.get_mut(key) {
+        row.session_count += 1;
+        row.input_tokens = row.input_tokens.saturating_add(metrics.input_tokens);
+        row.cached_tokens = row.cached_tokens.saturating_add(metrics.cached_tokens);
+        row.output_tokens = row.output_tokens.saturating_add(metrics.output_tokens);
+        row.compaction_count = row
+            .compaction_count
+            .saturating_add(metrics.compaction_count);
+    } else {
+        map.insert(
+            key.to_string(),
+            UsageBreakdownRow {
+                key: key.to_string(),
+                label: label.to_string(),
+                session_count: 1,
+                input_tokens: metrics.input_tokens,
+                cached_tokens: metrics.cached_tokens,
+                output_tokens: metrics.output_tokens,
+                compaction_count: metrics.compaction_count,
+            },
+        );
+    }
 }
 
 fn sort_breakdown(rows: &mut [UsageBreakdownRow]) {

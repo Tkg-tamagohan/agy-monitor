@@ -2135,9 +2135,11 @@ fn mon_08_refresh_now_and_rescan_update_realtime_customization_breakdown() {
     let initial_rules = handle
         .snapshot()
         .analysis
+        .as_ref()
         .unwrap()
         .buckets
         .customization_breakdown
+        .as_ref()
         .unwrap()
         .rules_files;
     assert!(initial_rules > 0);
@@ -2149,7 +2151,12 @@ fn mon_08_refresh_now_and_rescan_update_realtime_customization_breakdown() {
     let mut after_refresh_now = initial_rules;
     while Instant::now() < deadline {
         if let Some(a) = handle.snapshot().analysis {
-            let v = a.buckets.customization_breakdown.unwrap().rules_files;
+            let v = a
+                .buckets
+                .customization_breakdown
+                .as_ref()
+                .unwrap()
+                .rules_files;
             if v > initial_rules {
                 after_refresh_now = v;
                 break;
@@ -2173,7 +2180,12 @@ fn mon_08_refresh_now_and_rescan_update_realtime_customization_breakdown() {
         if !s.customizations_loading
             && let Some(a) = s.analysis
         {
-            let v = a.buckets.customization_breakdown.unwrap().rules_files;
+            let v = a
+                .buckets
+                .customization_breakdown
+                .as_ref()
+                .unwrap()
+                .rules_files;
             if v == 0 {
                 after_rescan = v;
                 break;

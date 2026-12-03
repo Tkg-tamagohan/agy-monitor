@@ -50,10 +50,10 @@ pub enum MonitorCommand {
 
 #[derive(Debug, Clone)]
 pub struct MonitorSnapshot {
-    pub index: SessionIndex,
+    pub index: Arc<SessionIndex>,
     pub selected_id: Option<String>,
     pub selected_project_root: Option<PathBuf>,
-    pub analysis: Option<ConversationAnalysis>,
+    pub analysis: Option<Arc<ConversationAnalysis>>,
     pub follow_latest: bool,
     pub paused: bool,
     pub poll_interval: Duration,
@@ -61,11 +61,11 @@ pub struct MonitorSnapshot {
     pub last_error: Option<String>,
     pub db_busy: bool,
     pub analysis_count: u64,
-    pub usage_report: Option<UsageReport>,
+    pub usage_report: Option<Arc<UsageReport>>,
     pub usage_loading: bool,
-    pub customizations: Option<CustomizationInventory>,
+    pub customizations: Option<Arc<CustomizationInventory>>,
     pub customizations_loading: bool,
-    pub project_customizations: Option<CustomizationInventory>,
+    pub project_customizations: Option<Arc<CustomizationInventory>>,
     pub project_customizations_root: Option<PathBuf>,
     pub project_customizations_loading: bool,
 }
@@ -73,7 +73,7 @@ pub struct MonitorSnapshot {
 impl Default for MonitorSnapshot {
     fn default() -> Self {
         Self {
-            index: SessionIndex::default(),
+            index: Arc::new(SessionIndex::default()),
             selected_id: None,
             selected_project_root: None,
             analysis: None,
@@ -178,7 +178,7 @@ impl MonitorHandle {
         let project_custom_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let latest_breakdown = Arc::new(Mutex::new(None::<CustomizationBreakdown>));
         let breakdown_version = Arc::new(AtomicU64::new(0));
-        let latest_index = Arc::new(Mutex::new(None::<SessionIndex>));
+        let latest_index = Arc::new(Mutex::new(None::<Arc<SessionIndex>>));
         let usage_gen = Arc::new(AtomicU64::new(0));
         let custom_gen = Arc::new(AtomicU64::new(0));
         let project_custom_gen = Arc::new(AtomicU64::new(0));
@@ -321,7 +321,7 @@ fn run_poller(
     model_scan_count: Arc<AtomicU64>,
     latest_breakdown: Arc<Mutex<Option<CustomizationBreakdown>>>,
     breakdown_version: Arc<AtomicU64>,
-    latest_index: Arc<Mutex<Option<SessionIndex>>>,
+    latest_index: Arc<Mutex<Option<Arc<SessionIndex>>>>,
     phase2_tx: Sender<Phase2Cmd>,
     shutdown_flag: Arc<AtomicBool>,
     usage_cancel: Arc<Mutex<Arc<AtomicBool>>>,
@@ -336,11 +336,11 @@ fn run_poller(
     let mut poll_interval = config.poll_interval;
     let mut selected_id: Option<String> = None;
     let mut cached_key: Option<AnalysisCacheKey> = None;
-    let mut cached_analysis: Option<ConversationAnalysis> = None;
+    let mut cached_analysis: Option<Arc<ConversationAnalysis>> = None;
     let mut cached_model_from_db = false;
     let mut analysis_count: u64 = 0;
     let mut model_label_cache: HashMap<String, (DbFingerprint, String)> = HashMap::new();
-    let mut cached_index: Option<SessionIndex> = None;
+    let mut cached_index: Option<Arc<SessionIndex>> = None;
     let mut busy_this_poll: HashSet<String> = HashSet::new();
 
     // Perform initial poll immediately on startup.
@@ -473,7 +473,7 @@ fn run_poller(
                     reanalyze_selected_with_cached_index(
                         &config,
                         selected_id.as_deref(),
-                        cached_index.as_ref(),
+                        cached_index.as_deref(),
                         &mut cached_key,
                         &mut cached_analysis,
                         &mut cached_model_from_db,
@@ -515,7 +515,7 @@ fn run_poller(
                             &config,
                             selected_id.as_deref(),
                             cached_key.as_ref(),
-                            cached_analysis.as_ref(),
+                            cached_analysis.as_deref(),
                             cached_model_from_db,
                             &mut model_label_cache,
                             &mut cached_index,
@@ -643,7 +643,7 @@ fn run_phase2_worker(
     snapshot: Arc<Mutex<MonitorSnapshot>>,
     latest_breakdown: Arc<Mutex<Option<CustomizationBreakdown>>>,
     breakdown_version: Arc<AtomicU64>,
-    latest_index: Arc<Mutex<Option<SessionIndex>>>,
+    latest_index: Arc<Mutex<Option<Arc<SessionIndex>>>>,
     shutdown_flag: Arc<AtomicBool>,
     usage_gen: Arc<AtomicU64>,
     custom_gen: Arc<AtomicU64>,
@@ -668,9 +668,9 @@ fn run_phase2_worker(
                 {
                     continue;
                 }
-                let index = load_session_index(&paths);
+                let index = Arc::new(load_session_index(&paths));
                 if let Ok(mut guard) = latest_index.lock() {
-                    *guard = Some(index.clone());
+                    *guard = Some(Arc::clone(&index));
                 }
                 if shutdown_flag.load(Ordering::SeqCst)
                     || cancel.load(Ordering::SeqCst)
@@ -692,7 +692,7 @@ fn run_phase2_worker(
                 }
                 if let Ok(mut guard) = snapshot.lock() {
                     if let Some(rep) = report {
-                        guard.usage_report = Some(rep);
+                        guard.usage_report = Some(Arc::new(rep));
                     }
                     guard.usage_loading = false;
                 }
@@ -724,7 +724,7 @@ fn run_phase2_worker(
                         breakdown_changed = true;
                     }
                     if let Ok(mut guard) = snapshot.lock() {
-                        guard.customizations = Some(inv_val);
+                        guard.customizations = Some(Arc::new(inv_val));
                         guard.customizations_loading = false;
                     }
                 } else if let Ok(mut guard) = snapshot.lock() {
@@ -765,7 +765,7 @@ fn run_phase2_worker(
                 }
                 if let Ok(mut guard) = snapshot.lock() {
                     if let Some(inv_val) = inv {
-                        guard.project_customizations = Some(inv_val);
+                        guard.project_customizations = Some(Arc::new(inv_val));
                         guard.project_customizations_root = if root.as_os_str().is_empty() {
                             None
                         } else {
@@ -956,7 +956,7 @@ fn analyze_selected_in_index(
     selected_id: Option<&str>,
     force_reanalyze: bool,
     cached_key: &mut Option<AnalysisCacheKey>,
-    cached_analysis: &mut Option<ConversationAnalysis>,
+    cached_analysis: &mut Option<Arc<ConversationAnalysis>>,
     cached_model_from_db: &mut bool,
     analysis_count: &mut u64,
     latest_breakdown: &Arc<Mutex<Option<CustomizationBreakdown>>>,
@@ -1036,7 +1036,7 @@ fn analyze_selected_in_index(
             // Do not freeze the cache key if the DB was busy so the next poll
             // retries reading model/limit metadata once the lock clears.
             *cached_key = if res.db_busy { None } else { Some(key) };
-            *cached_analysis = Some(res);
+            *cached_analysis = Some(Arc::new(res));
             *cached_model_from_db = model_from_db;
             *analysis_count += 1;
             (analysis_db_busy, Some(db_fp), None, true)
@@ -1056,7 +1056,7 @@ fn reanalyze_selected_with_cached_index(
     selected_id: Option<&str>,
     cached_index: Option<&SessionIndex>,
     cached_key: &mut Option<AnalysisCacheKey>,
-    cached_analysis: &mut Option<ConversationAnalysis>,
+    cached_analysis: &mut Option<Arc<ConversationAnalysis>>,
     cached_model_from_db: &mut bool,
     analysis_count: &mut u64,
     latest_breakdown: &Arc<Mutex<Option<CustomizationBreakdown>>>,
@@ -1103,11 +1103,11 @@ fn perform_poll(
     follow_latest: &mut bool,
     selected_id: &mut Option<String>,
     cached_key: &mut Option<AnalysisCacheKey>,
-    cached_analysis: &mut Option<ConversationAnalysis>,
+    cached_analysis: &mut Option<Arc<ConversationAnalysis>>,
     cached_model_from_db: &mut bool,
     analysis_count: &mut u64,
     model_label_cache: &mut HashMap<String, (DbFingerprint, String)>,
-    cached_index: &mut Option<SessionIndex>,
+    cached_index: &mut Option<Arc<SessionIndex>>,
     busy_this_poll: &mut HashSet<String>,
     paused: bool,
     force_reanalyze: bool,
@@ -1116,7 +1116,7 @@ fn perform_poll(
     model_scan_count: &Arc<AtomicU64>,
     latest_breakdown: &Arc<Mutex<Option<CustomizationBreakdown>>>,
     breakdown_version: &Arc<AtomicU64>,
-    latest_index: &Arc<Mutex<Option<SessionIndex>>>,
+    latest_index: &Arc<Mutex<Option<Arc<SessionIndex>>>>,
     snapshot: &Arc<Mutex<MonitorSnapshot>>,
 ) -> bool {
     if refresh_breakdown {
@@ -1160,7 +1160,7 @@ fn perform_poll(
         selected_id.as_deref(),
         selected_db_fp,
         analysis_db_busy,
-        cached_analysis.as_ref(),
+        cached_analysis.as_deref(),
         *cached_model_from_db,
         true,
         model_label_cache,
@@ -1175,11 +1175,12 @@ fn perform_poll(
         .and_then(|id| index.by_id.get(id))
         .and_then(|s| resolve_project_root_from_workspace_keys(&s.workspace_keys));
 
+    let index = Arc::new(index);
     if let Ok(mut guard) = latest_index.lock() {
-        *guard = Some(index.clone());
+        *guard = Some(Arc::clone(&index));
     }
     if let Ok(mut guard) = snapshot.lock() {
-        guard.index = index.clone();
+        guard.index = Arc::clone(&index);
         guard.selected_id = selected_id.clone();
         guard.selected_project_root = selected_project_root;
         guard.analysis = cached_analysis.clone();
@@ -1207,14 +1208,15 @@ fn perform_model_backfill_tick(
     cached_analysis: Option<&ConversationAnalysis>,
     cached_model_from_db: bool,
     model_label_cache: &mut HashMap<String, (DbFingerprint, String)>,
-    cached_index: &mut Option<SessionIndex>,
+    cached_index: &mut Option<Arc<SessionIndex>>,
     busy_this_poll: &mut HashSet<String>,
     model_scan_count: &Arc<AtomicU64>,
     snapshot: &Arc<Mutex<MonitorSnapshot>>,
 ) -> bool {
-    let Some(index) = cached_index.as_mut() else {
+    let Some(index_arc) = cached_index.as_mut() else {
         return false;
     };
+    let index = Arc::make_mut(index_arc);
 
     let selected_db_fp = selected_id.and_then(|id| {
         index.by_id.get(id).map(|summary| {
@@ -1248,7 +1250,7 @@ fn perform_model_backfill_tick(
     let now = Utc::now();
 
     if let Ok(mut guard) = snapshot.lock() {
-        guard.index = index.clone();
+        guard.index = Arc::clone(index_arc);
         guard.last_updated_at = Some(now);
         guard.db_busy = db_busy;
     }

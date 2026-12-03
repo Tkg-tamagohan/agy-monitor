@@ -214,15 +214,32 @@ impl StepTypeFilter {
     }
 }
 
+pub(crate) fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 fn step_matches_query(step: &StepSummary, q_lower: &str) -> bool {
     if q_lower.is_empty() {
         return true;
     }
-    step.summary.to_lowercase().contains(q_lower)
-        || step.step_type.to_lowercase().contains(q_lower)
+    contains_ignore_case(&step.summary, q_lower)
+        || contains_ignore_case(&step.step_type, q_lower)
         || step.step_index.to_string().contains(q_lower)
-        || step.source.to_lowercase().contains(q_lower)
-        || step.status.to_lowercase().contains(q_lower)
+        || contains_ignore_case(&step.source, q_lower)
+        || contains_ignore_case(&step.status, q_lower)
 }
 
 fn surface_index(surface: Surface) -> usize {
@@ -282,6 +299,7 @@ pub struct AgyMonitorApp {
     export_notice: Option<(String, bool, Instant)>,
     usage_view_state: UsageViewState,
     phase2_initialized: bool,
+    frame_snapshot: Option<MonitorSnapshot>,
 }
 
 impl AgyMonitorApp {
@@ -354,6 +372,7 @@ impl AgyMonitorApp {
             export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
+            frame_snapshot: None,
         }
     }
 
@@ -628,12 +647,22 @@ impl AgyMonitorApp {
         }
         Some(eval)
     }
+    fn run_frame_logic(&mut self, ctx: &egui::Context) {
+        let snap = self.monitor.snapshot();
+        let _ = self.run_logic_pass(ctx, &snap);
+        self.frame_snapshot = Some(snap);
+    }
+
+    fn take_frame_snapshot(&mut self) -> MonitorSnapshot {
+        self.frame_snapshot
+            .take()
+            .unwrap_or_else(|| self.monitor.snapshot())
+    }
 }
 
 impl eframe::App for AgyMonitorApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let snap = self.monitor.snapshot();
-        let _ = self.run_logic_pass(ctx, &snap);
+        self.run_frame_logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -648,7 +677,7 @@ impl eframe::App for AgyMonitorApp {
         });
         self.record_window_geometry(inner_rect, outer_rect, maximized, minimized);
 
-        let snap = self.monitor.snapshot();
+        let snap = self.take_frame_snapshot();
         self.render_ui(ui, &snap);
         self.maybe_save_debounced(ui.ctx());
     }
@@ -970,16 +999,16 @@ impl AgyMonitorApp {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let project_ctx = ProjectScanContext {
                         selected_project_root: snap.selected_project_root.as_deref(),
-                        project_customizations: snap.project_customizations.as_ref(),
+                        project_customizations: snap.project_customizations.as_deref(),
                         project_customizations_root: snap.project_customizations_root.as_deref(),
                         project_customizations_loading: snap.project_customizations_loading,
                     };
                     let actions = render_usage_phase2_with_project(
                         ui,
                         &mut self.usage_view_state,
-                        snap.usage_report.as_ref(),
+                        snap.usage_report.as_deref(),
                         snap.usage_loading,
-                        snap.customizations.as_ref(),
+                        snap.customizations.as_deref(),
                         snap.customizations_loading,
                         project_ctx,
                         &palette,
@@ -2982,14 +3011,12 @@ fn draw_threshold_bar(
 }
 
 fn session_matches_query(s: &SessionSummary, q: &str) -> bool {
-    s.display_title.to_lowercase().contains(q)
-        || s.conversation_id.to_lowercase().contains(q)
-        || s.project_label.to_lowercase().contains(q)
-        || s.agent_name.to_lowercase().contains(q)
-        || s.model_label.to_lowercase().contains(q)
-        || format_model_short_label(&s.model_label)
-            .to_lowercase()
-            .contains(q)
+    contains_ignore_case(&s.display_title, q)
+        || contains_ignore_case(&s.conversation_id, q)
+        || contains_ignore_case(&s.project_label, q)
+        || contains_ignore_case(&s.agent_name, q)
+        || contains_ignore_case(&s.model_label, q)
+        || contains_ignore_case(&format_model_short_label(&s.model_label), q)
 }
 
 fn truncate_ui(text: &str, max_chars: usize) -> String {
@@ -3295,10 +3322,10 @@ mod tests {
         };
 
         MonitorSnapshot {
-            index,
+            index: Arc::new(index),
             selected_id: Some(conv_id),
             selected_project_root: None,
-            analysis: Some(analysis),
+            analysis: Some(Arc::new(analysis)),
             follow_latest: true,
             paused: false,
             poll_interval: Duration::from_secs(2),
@@ -3365,6 +3392,7 @@ mod tests {
             export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
+            frame_snapshot: None,
         };
         (tmp, app)
     }
@@ -3661,7 +3689,7 @@ mod tests {
 
         // >200 steps cap notice & slice boundaries in both sort orders
         let mut snap_many = sample_snapshot();
-        if let Some(a) = snap_many.analysis.as_mut() {
+        if let Some(a) = snap_many.analysis.as_mut().map(Arc::make_mut) {
             a.step_summaries = (0..205)
                 .map(|i| StepSummary {
                     step_index: i,
@@ -3702,7 +3730,7 @@ mod tests {
 
         // Empty step_summaries renders empty-state label without panic
         let mut snap_empty = sample_snapshot();
-        if let Some(a) = snap_empty.analysis.as_mut() {
+        if let Some(a) = snap_empty.analysis.as_mut().map(Arc::make_mut) {
             a.step_summaries.clear();
             a.step_count = 0;
         }
@@ -3716,7 +3744,7 @@ mod tests {
 
     fn sample_snapshot_with_60_steps() -> MonitorSnapshot {
         let mut snap = sample_snapshot();
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.step_summaries = (0..60)
                 .map(|i| StepSummary {
                     step_index: i,
@@ -3833,10 +3861,11 @@ mod tests {
         let mut snap = sample_snapshot();
         let root_id = snap.selected_id.clone().unwrap();
         let short_title = "セッションタイトル検証";
-        if let Some(s) = snap.index.by_id.get_mut(&root_id) {
+        let idx = Arc::make_mut(&mut snap.index);
+        if let Some(s) = idx.by_id.get_mut(&root_id) {
             s.display_title = short_title.to_string();
         }
-        if let Some(node) = snap.index.roots.first_mut() {
+        if let Some(node) = idx.roots.first_mut() {
             node.summary.display_title = short_title.to_string();
         }
         app.expanded_roots.insert(root_id);
@@ -3927,10 +3956,11 @@ mod tests {
         let mut snap = sample_snapshot_with_60_steps();
         let root_id = snap.selected_id.clone().unwrap();
         let short_title = "狭幅ペイン検証";
-        if let Some(s) = snap.index.by_id.get_mut(&root_id) {
+        let idx = Arc::make_mut(&mut snap.index);
+        if let Some(s) = idx.by_id.get_mut(&root_id) {
             s.display_title = short_title.to_string();
         }
-        if let Some(node) = snap.index.roots.first_mut() {
+        if let Some(node) = idx.roots.first_mut() {
             node.summary.display_title = short_title.to_string();
         }
 
@@ -4124,7 +4154,7 @@ mod tests {
             by_id.insert(s.conversation_id.clone(), s.clone());
         }
         let mut snap = base_snap;
-        snap.index = SessionIndex {
+        snap.index = Arc::new(SessionIndex {
             projects: vec![],
             roots: vec![
                 SessionTreeNode {
@@ -4142,9 +4172,9 @@ mod tests {
             ],
             by_id,
             db_busy: false,
-        };
+        });
         snap.selected_id = Some("conv-orch-111".to_string());
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.conversation_id = "conv-orch-111".to_string();
         }
 
@@ -4308,6 +4338,7 @@ mod tests {
             export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
+            frame_snapshot: None,
         };
 
         let mut snap = sample_snapshot();
@@ -4315,12 +4346,12 @@ mod tests {
             let mut child_sum = sub_template;
             child_sum.conversation_id = existing_child_id.clone();
             child_sum.display_title = "Child Subagent Session".to_string();
-            snap.index
+            Arc::make_mut(&mut snap.index)
                 .by_id
                 .insert(existing_child_id.clone(), child_sum);
         }
 
-        if let Some(analysis) = snap.analysis.as_mut() {
+        if let Some(analysis) = snap.analysis.as_mut().map(Arc::make_mut) {
             analysis.spawned_subagents = vec![
                 SpawnedSubagent {
                     type_name: "research".to_string(),
@@ -4511,7 +4542,7 @@ mod tests {
         // 2. Unregistered model badge & cache drop highlight rendering
         let (_tmp, mut app) = make_test_app();
         let mut snap = sample_snapshot();
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.model.model_id = String::new();
             a.model.model_label = "Default model".to_string();
             a.model.raw_model_id = Some(99999);
@@ -4641,7 +4672,7 @@ mod tests {
 
         // Fallback model from pbtxt coexisting with unregistered DB ID must still show the badge
         let mut fallback_snap = sample_snapshot();
-        if let Some(a) = fallback_snap.analysis.as_mut() {
+        if let Some(a) = fallback_snap.analysis.as_mut().map(Arc::make_mut) {
             a.model.model_id = "claude-opus-4-6".to_string();
             a.model.model_label = "Claude Opus 4.6".to_string();
             a.model.raw_model_id = Some(99999);
@@ -4890,7 +4921,7 @@ mod tests {
         let (_tmp, mut app) = make_test_app();
         app.compact_mode = true;
         let mut snap = sample_snapshot();
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.used_percent = 92.0;
             a.used_tokens = 184_000;
         }
@@ -4924,7 +4955,7 @@ mod tests {
     fn gui_15_minimized_logic_pass_emits_user_attention_and_low_warn_recovers() {
         let (_tmp, mut app) = make_test_app();
         let mut snap = sample_snapshot();
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.used_percent = 90.0;
             a.used_tokens = 180_000;
         }
@@ -5090,7 +5121,7 @@ mod tests {
         let (_tmp, mut app) = make_test_app();
         let mut snap = sample_snapshot();
         let long_summary = format!("LONG_PREVIEW_HEAD_{}_LONG_PREVIEW_TAIL", "x".repeat(140));
-        if let Some(a) = snap.analysis.as_mut() {
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut) {
             a.step_summaries = vec![
                 StepSummary {
                     step_index: 0,
@@ -5285,17 +5316,15 @@ mod tests {
         let n_cli = make_root("id-cli", "CLI Session Two", Surface::Cli, 2000);
         let n_ide = make_root("id-ide", "IDE Session Three", Surface::Ide, 1000);
 
-        snap.index.by_id.clear();
-        snap.index
-            .by_id
+        let idx = Arc::make_mut(&mut snap.index);
+        idx.by_id.clear();
+        idx.by_id
             .insert("id-app".to_string(), n_app.summary.clone());
-        snap.index
-            .by_id
+        idx.by_id
             .insert("id-cli".to_string(), n_cli.summary.clone());
-        snap.index
-            .by_id
+        idx.by_id
             .insert("id-ide".to_string(), n_ide.summary.clone());
-        snap.index.roots = vec![n_app, n_cli, n_ide];
+        idx.roots = vec![n_app, n_cli, n_ide];
         snap.selected_id = Some("id-app".to_string());
 
         // Pre-seed a non-existent pinned ID to verify it is ignored cleanly at render time
@@ -5420,11 +5449,11 @@ mod tests {
             model_label: String::new(),
             ..template
         };
-        snap_with_child
-            .index
+        let child_idx = Arc::make_mut(&mut snap_with_child.index);
+        child_idx
             .by_id
             .insert("id-app-child".to_string(), child_sub.clone());
-        snap_with_child.index.roots[0].children.push(child_sub);
+        child_idx.roots[0].children.push(child_sub);
         app.expanded_roots.insert("id-app".to_string());
         app.pinned_session_ids = vec!["id-app-child".to_string()];
 
@@ -5588,6 +5617,7 @@ mod tests {
             export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
+            frame_snapshot: None,
         };
 
         // Construct deterministic snapshot with id1 above id2
@@ -5614,11 +5644,12 @@ mod tests {
             nesting_depth: 1,
             ..template
         };
-        snap.index.by_id.clear();
-        snap.index.by_id.insert(id1.clone(), s1.clone());
-        snap.index.by_id.insert(id2.clone(), s2.clone());
-        snap.index.by_id.insert(child1.clone(), c1.clone());
-        snap.index.roots = vec![
+        let idx = Arc::make_mut(&mut snap.index);
+        idx.by_id.clear();
+        idx.by_id.insert(id1.clone(), s1.clone());
+        idx.by_id.insert(id2.clone(), s2.clone());
+        idx.by_id.insert(child1.clone(), c1.clone());
+        idx.roots = vec![
             SessionTreeNode {
                 summary: s1,
                 children: vec![c1],
@@ -5821,13 +5852,14 @@ mod tests {
         let mut snap = sample_snapshot_with_60_steps();
         let root_id = snap.selected_id.clone().unwrap();
         let short_title = "狭幅ペイン検証";
-        if let Some(s) = snap.index.by_id.get_mut(&root_id) {
+        let idx = Arc::make_mut(&mut snap.index);
+        if let Some(s) = idx.by_id.get_mut(&root_id) {
             s.display_title = short_title.to_string();
         }
-        if let Some(node) = snap.index.roots.first_mut() {
+        if let Some(node) = idx.roots.first_mut() {
             node.summary.display_title = short_title.to_string();
         }
-        if let Some(a) = snap.analysis.as_mut()
+        if let Some(a) = snap.analysis.as_mut().map(Arc::make_mut)
             && let Some(last) = a.step_summaries.last_mut()
         {
             last.summary = "NARROW_PREVIEW_FULL_TEXT_MARKER".to_string();
@@ -5906,5 +5938,43 @@ mod tests {
                 "preview body must be visible at {viewport:?}"
             );
         }
+    }
+
+    #[test]
+    fn gui_24_frame_snapshot_reuses_within_frame_and_refreshes_next_frame() {
+        let (_tmp, mut app) = make_test_app();
+        let ctx = egui::Context::default();
+
+        // Frame 1: logic() caches the snapshot (paused = false) and ui() consumes it.
+        let _ = wait_for_monitor_state(&app.monitor, |s| !s.paused);
+        app.run_frame_logic(&ctx);
+        assert!(app.frame_snapshot.is_some());
+
+        // Mutate monitor state (paused = true) AFTER logic() of frame 1.
+        app.monitor.send(MonitorCommand::SetPaused(true));
+        let _ = wait_for_monitor_state(&app.monitor, |s| s.paused);
+
+        // ui() of frame 1 consumes the cached snapshot (still paused = false) and clears cache.
+        let frame1_snap = app.take_frame_snapshot();
+        assert!(!frame1_snap.paused);
+        assert!(app.frame_snapshot.is_none());
+
+        // Frame 2: next logic() + ui() observes the updated snapshot (paused = true).
+        app.run_frame_logic(&ctx);
+        let frame2_snap = app.take_frame_snapshot();
+        assert!(frame2_snap.paused);
+        assert!(app.frame_snapshot.is_none());
+
+        // Fallback when ui() runs without preceding logic() still fetches fresh state.
+        app.monitor.send(MonitorCommand::SetPaused(false));
+        let _ = wait_for_monitor_state(&app.monitor, |s| !s.paused);
+        let fallback_snap = app.take_frame_snapshot();
+        assert!(!fallback_snap.paused);
+
+        // contains_ignore_case handles ASCII fast-path and Unicode fallback identically.
+        assert!(contains_ignore_case("Claude Opus 4.6 (High)", "opus 4.6"));
+        assert!(!contains_ignore_case("short", "longer-needle"));
+        assert!(contains_ignore_case("日本語Test文字列", "test文字"));
+        assert!(contains_ignore_case("anything", ""));
     }
 }
