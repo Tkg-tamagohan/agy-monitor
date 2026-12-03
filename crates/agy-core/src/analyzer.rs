@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -321,19 +323,34 @@ pub fn est_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let char_len = text.chars().count();
-    if char_len == 0 {
-        return 0;
-    }
 
-    let mut sample_len: usize = 0;
-    let mut punct: usize = 0;
-    for ch in text.chars().take(2000) {
-        sample_len += 1;
-        if matches!(ch, '{' | '}' | '[' | ']' | ':' | '"' | '<' | '>' | '\\') {
-            punct += 1;
+    let (char_len, sample_len, punct) = if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let sample = &bytes[..bytes.len().min(2000)];
+        let mut punct = 0usize;
+        for &b in sample {
+            if matches!(
+                b,
+                b'{' | b'}' | b'[' | b']' | b':' | b'"' | b'<' | b'>' | b'\\'
+            ) {
+                punct += 1;
+            }
         }
-    }
+        (bytes.len(), sample.len(), punct)
+    } else {
+        let mut char_len = 0usize;
+        let mut punct = 0usize;
+        let mut chars = text.chars();
+        for ch in chars.by_ref().take(2000) {
+            char_len += 1;
+            if matches!(ch, '{' | '}' | '[' | ']' | ':' | '"' | '<' | '>' | '\\') {
+                punct += 1;
+            }
+        }
+        let sample_len = char_len;
+        char_len += chars.count();
+        (char_len, sample_len, punct)
+    };
 
     let density = if sample_len > 0 {
         punct as f64 / sample_len as f64
@@ -358,7 +375,7 @@ pub fn est_step_tokens(step: &TranscriptStep) -> u64 {
 }
 
 pub fn parse_transcript_steps(raw_text: &str) -> Vec<TranscriptStep> {
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(raw_text.len() / 512);
     for line in raw_text.lines() {
         if line.trim().is_empty() {
             continue;
@@ -1098,10 +1115,127 @@ pub(crate) fn analyze_conversation_with_meta_and_customizations(
     ))
 }
 
-fn read_file_utf8_lossy(path: &Path) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
+struct NoAllocStr;
+
+impl<'de> serde::Deserialize<'de> for NoAllocStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = NoAllocStr;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(NoAllocStr)
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+struct NoAllocSeq<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for NoAllocSeq<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = NoAllocSeq<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<T>()?.is_some() {}
+                Ok(NoAllocSeq(std::marker::PhantomData))
+            }
+        }
+        deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct ToolCallProbe {
+    #[serde(rename = "name", default)]
+    _name: Option<NoAllocStr>,
+    #[serde(rename = "args", default)]
+    _args: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptStepProbe {
+    #[serde(rename = "step_index", default)]
+    _step_index: Option<u64>,
+    #[serde(rename = "source", default)]
+    _source: Option<NoAllocStr>,
+    #[serde(rename = "type", default)]
+    _step_type: Option<NoAllocStr>,
+    #[serde(rename = "status", default)]
+    _status: Option<NoAllocStr>,
+    #[serde(rename = "created_at", default)]
+    _created_at: Option<NoAllocStr>,
+    #[serde(rename = "content", default)]
+    _content: Option<NoAllocStr>,
+    #[serde(rename = "thinking", default)]
+    _thinking: Option<NoAllocStr>,
+    #[serde(rename = "media", default)]
+    _media: Option<NoAllocSeq<serde::de::IgnoredAny>>,
+    #[serde(rename = "input_tokens", default)]
+    _input_tokens: Option<u64>,
+    #[serde(rename = "cache_read_tokens", default)]
+    _cache_read_tokens: Option<u64>,
+    #[serde(rename = "output_tokens", default)]
+    _output_tokens: Option<u64>,
+    #[serde(rename = "tool_calls", default)]
+    _tool_calls: Option<NoAllocSeq<ToolCallProbe>>,
+}
+
+fn read_transcript_file_steps(path: &Path, skip_valid: usize, out: &mut Vec<TranscriptStep>) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    if skip_valid == 0
+        && let Ok(meta) = file.metadata()
+    {
+        let est = (meta.len() as usize) / 512;
+        if est > out.capacity().saturating_sub(out.len()) {
+            out.reserve(est);
+        }
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut skipped = 0usize;
+
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line_cow = match std::str::from_utf8(&buf) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&buf),
+        };
+        let line = line_cow.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if skipped < skip_valid {
+            if serde_json::from_str::<TranscriptStepProbe>(line).is_ok() {
+                skipped += 1;
+            }
+            continue;
+        }
+        if let Ok(step) = serde_json::from_str::<TranscriptStep>(line) {
+            out.push(step);
+        }
     }
 }
 
@@ -1111,19 +1245,17 @@ fn load_combined_steps(
     tfp: &TranscriptFingerprint,
 ) -> Vec<TranscriptStep> {
     if tfp.full.exists {
-        let full_raw = read_file_utf8_lossy(full_path);
-        let mut steps = parse_transcript_steps(&full_raw);
+        let mut steps = Vec::new();
+        read_transcript_file_steps(full_path, 0, &mut steps);
         if tfp.compact.exists && tfp.compact.mtime_ns > tfp.full.mtime_ns {
-            let compact_raw = read_file_utf8_lossy(compact_path);
-            let compact_steps = parse_transcript_steps(&compact_raw);
-            if compact_steps.len() > steps.len() {
-                steps.extend_from_slice(&compact_steps[steps.len()..]);
-            }
+            let existing = steps.len();
+            read_transcript_file_steps(compact_path, existing, &mut steps);
         }
         steps
     } else if tfp.compact.exists {
-        let compact_raw = read_file_utf8_lossy(compact_path);
-        parse_transcript_steps(&compact_raw)
+        let mut steps = Vec::new();
+        read_transcript_file_steps(compact_path, 0, &mut steps);
+        steps
     } else {
         Vec::new()
     }
@@ -1471,5 +1603,151 @@ mod tests {
         assert_eq!(explicit_bd.mcp_deferred, 123);
         assert_eq!(explicit_bd.skills_deferred, 456);
         assert_eq!(explicit_bd.rules_deferred, 789);
+    }
+
+    #[test]
+    fn ctx_08_est_text_tokens_matches_reference_across_ascii_and_multibyte_boundaries() {
+        fn reference_est_text_tokens(text: &str) -> u64 {
+            if text.is_empty() {
+                return 0;
+            }
+            let char_len = text.chars().count();
+            if char_len == 0 {
+                return 0;
+            }
+            let mut sample_len: usize = 0;
+            let mut punct: usize = 0;
+            for ch in text.chars().take(2000) {
+                sample_len += 1;
+                if matches!(ch, '{' | '}' | '[' | ']' | ':' | '"' | '<' | '>' | '\\') {
+                    punct += 1;
+                }
+            }
+            let density = if sample_len > 0 {
+                punct as f64 / sample_len as f64
+            } else {
+                0.0
+            };
+            let chars_per_token = if density > 0.08 { 3.45 } else { 3.85 };
+            ((char_len as f64) / chars_per_token).ceil().max(1.0) as u64
+        }
+
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "a".to_string(),
+            "{".to_string(),
+            "あ".to_string(),
+            "🦀".to_string(),
+        ];
+
+        for len in [1999usize, 2000, 2001, 2500] {
+            // Pure ASCII prose (low punctuation density)
+            cases.push("a".repeat(len));
+            // Pure ASCII JSON-like (high punctuation density > 0.08)
+            cases.push(
+                "{\"k\":\"v\"},"
+                    .repeat((len / 10) + 1)
+                    .chars()
+                    .take(len)
+                    .collect(),
+            );
+            // Non-ASCII prose (multi-byte Japanese > 2000 chars)
+            cases.push("あ".repeat(len));
+            // Non-ASCII with punctuation only after the 2000-char sample window
+            let mut late_punct = "あ".repeat(len.min(2000));
+            if len > 2000 {
+                late_punct.push_str(&"{}".repeat(len - 2000));
+            }
+            cases.push(late_punct);
+            // Non-ASCII mixed with high punctuation inside the first 2000 chars
+            let mut mixed = "{\"キー\":\"値\"}".repeat((len / 9) + 1);
+            mixed = mixed.chars().take(len).collect();
+            cases.push(mixed);
+        }
+
+        for case in &cases {
+            assert_eq!(
+                est_text_tokens(case),
+                reference_est_text_tokens(case),
+                "mismatch for char_len={}, is_ascii={}",
+                case.chars().count(),
+                case.is_ascii()
+            );
+        }
+    }
+
+    #[test]
+    fn ctx_09_load_combined_steps_handles_invalid_utf8_and_compact_diff_with_corrupted_lines() {
+        use std::time::{Duration, SystemTime};
+
+        let tmp = TempDir::new().unwrap();
+        let logs = tmp.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let full_path = logs.join("transcript_full.jsonl");
+        let compact_path = logs.join("transcript.jsonl");
+
+        // Full has 2 valid steps + 1 malformed line + invalid UTF-8 bytes inside content
+        let mut full_bytes = Vec::new();
+        full_bytes.extend_from_slice(br#"{"step_index":0,"type":"USER_INPUT","content":"hello "#);
+        full_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        full_bytes.extend_from_slice(b" world\"}\n");
+        full_bytes.extend_from_slice(b"{not valid json\n");
+        full_bytes.extend_from_slice(
+            b"{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"reply1\"}\n",
+        );
+        std::fs::write(&full_path, &full_bytes).unwrap();
+
+        // Compact is newer, contains malformed lines / wrong JSON types in the skipped prefix,
+        // plus 2 newly appended steps (one with CRLF and invalid UTF-8) and a torn trailing line.
+        let mut compact_bytes = Vec::new();
+        compact_bytes.extend_from_slice(b"\n   \r\n");
+        compact_bytes.extend_from_slice(b"{corrupt prefix line\n");
+        compact_bytes.extend_from_slice(b"[1, 2, 3]\n");
+        compact_bytes.extend_from_slice(b"{\"step_index\":\"wrong_type\"}\n");
+        compact_bytes.extend_from_slice(
+            b"{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"compact0\"}\r\n",
+        );
+        compact_bytes.extend_from_slice(
+            b"{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"compact1\"}\n",
+        );
+        compact_bytes.extend_from_slice(
+            b"{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"new_step_2\"}\r\n",
+        );
+        compact_bytes.extend_from_slice(
+            br#"{"step_index":3,"type":"PLANNER_RESPONSE","content":"new_step_3_"#,
+        );
+        compact_bytes.extend_from_slice(&[0x80, 0xFF]);
+        compact_bytes.extend_from_slice(b"\"}\n");
+        compact_bytes.extend_from_slice(b"{\"step_index\":4,\"content\":\"torn");
+        std::fs::write(&compact_path, &compact_bytes).unwrap();
+
+        let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        let newer = older + Duration::from_secs(30);
+        std::fs::File::options()
+            .write(true)
+            .open(&full_path)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&compact_path)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+
+        let tfp = TranscriptFingerprint::from_logs_dir(&logs);
+        let steps = load_combined_steps(&full_path, &compact_path, &tfp);
+
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].step_index, Some(0));
+        assert!(steps[0].content.as_deref().unwrap().contains('\u{FFFD}'));
+        assert_eq!(steps[1].step_index, Some(1));
+        assert_eq!(steps[1].content.as_deref(), Some("reply1"));
+        assert_eq!(steps[2].step_index, Some(2));
+        assert_eq!(steps[2].content.as_deref(), Some("new_step_2"));
+        assert_eq!(steps[3].step_index, Some(3));
+        assert!(steps[3].content.as_deref().unwrap().contains('\u{FFFD}'));
     }
 }

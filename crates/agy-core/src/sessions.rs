@@ -193,7 +193,7 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
-            if !is_valid_conv_id(&id) {
+            if !is_valid_conv_id(&id) || raw_map.contains_key(&id) {
                 continue;
             }
             let logs_dir = entry.path().join(".system_generated").join("logs");
@@ -203,26 +203,24 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
             if !tfp.exists() && !dfp.exists() {
                 continue;
             }
-            if !raw_map.contains_key(&id) {
-                let mtime_ms = tfp.latest_mtime_ms().max(dfp.latest_mtime_ms());
-                raw_map.insert(
-                    id.clone(),
-                    RawSummaryRow {
-                        conversation_id: id,
-                        surface: root.surface,
-                        app_data_dir: root.dir.clone(),
-                        title: String::new(),
-                        preview: String::new(),
-                        workspace_keys: Vec::new(),
-                        workspace_paths: Vec::new(),
-                        project_id: String::new(),
-                        agent_name: String::new(),
-                        parent_conversation_id: String::new(),
-                        nesting_depth: 0,
-                        last_modified_ms: mtime_ms,
-                    },
-                );
-            }
+            let mtime_ms = tfp.latest_mtime_ms().max(dfp.latest_mtime_ms());
+            raw_map.insert(
+                id.clone(),
+                RawSummaryRow {
+                    conversation_id: id,
+                    surface: root.surface,
+                    app_data_dir: root.dir.clone(),
+                    title: String::new(),
+                    preview: String::new(),
+                    workspace_keys: Vec::new(),
+                    workspace_paths: Vec::new(),
+                    project_id: String::new(),
+                    agent_name: String::new(),
+                    parent_conversation_id: String::new(),
+                    nesting_depth: 0,
+                    last_modified_ms: mtime_ms,
+                },
+            );
         }
     }
 
@@ -711,5 +709,91 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].conversation_id, conv_id);
         assert_eq!(rows[0].title, "Deterministic Recovery");
+    }
+
+    #[test]
+    fn sess_04_brain_supplement_skips_registered_and_keeps_unregistered() {
+        let tmp = TempDir::new().unwrap();
+        let gemini = tmp.path().join(".gemini");
+        let app = gemini.join("antigravity");
+        std::fs::create_dir_all(&app).unwrap();
+
+        let registered_id = "11111111-1111-1111-1111-111111111111";
+        let unregistered_id = "22222222-2222-2222-2222-222222222222";
+        let empty_brain_id = "33333333-3333-3333-3333-333333333333";
+
+        let sum_db = app.join("conversation_summaries.db");
+        let conn = Connection::open_with_flags(
+            &sum_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, '', '', '', '', '', 0, '2026-11-24 10:00:00+00:00')",
+            rusqlite::params![registered_id, "Registered Title"],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Registered session also exists under brain/
+        let reg_logs = app
+            .join("brain")
+            .join(registered_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&reg_logs).unwrap();
+        std::fs::write(
+            reg_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        // Unregistered session exists only under brain/
+        let unreg_logs = app
+            .join("brain")
+            .join(unregistered_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&unreg_logs).unwrap();
+        std::fs::write(
+            unreg_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"unregistered\"}\n",
+        )
+        .unwrap();
+
+        // Empty brain directory without logs or conversation DB must be ignored
+        std::fs::create_dir_all(app.join("brain").join(empty_brain_id)).unwrap();
+
+        let paths = GeminiPaths::from_gemini_dir(&gemini);
+        let index = load_session_index(&paths);
+
+        assert_eq!(index.by_id.len(), 2);
+        let reg = index.by_id.get(registered_id).expect("registered present");
+        assert_eq!(reg.title, "Registered Title");
+        assert!(reg.has_transcript);
+
+        let unreg = index
+            .by_id
+            .get(unregistered_id)
+            .expect("unregistered supplemented");
+        assert!(unreg.title.is_empty());
+        assert!(unreg.has_transcript);
+        assert!(unreg.effective_mtime_ms > 0);
+
+        assert!(!index.by_id.contains_key(empty_brain_id));
     }
 }

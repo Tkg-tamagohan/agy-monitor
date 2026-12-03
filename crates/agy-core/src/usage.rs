@@ -202,12 +202,12 @@ pub fn aggregate_usage_at(
     let mut total_output_tokens: u64 = 0;
     let mut total_compactions: usize = 0;
 
-    let mut daily_map: HashMap<String, DailyUsagePoint> = HashMap::new();
+    let mut daily_map: HashMap<NaiveDate, DailyUsagePoint> = HashMap::new();
     let mut model_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
     let mut project_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
     let mut surface_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
     let mut tool_map: HashMap<String, AggregatedToolUsage> = HashMap::new();
-    let mut sessions: Vec<UsageSessionRow> = Vec::new();
+    let mut sessions: Vec<UsageSessionRow> = Vec::with_capacity(total_sessions.min(max_sessions));
 
     for (summary, session_date) in candidates.into_iter().take(max_sessions) {
         if cancel.load(Ordering::Relaxed) {
@@ -227,16 +227,11 @@ pub fn aggregate_usage_at(
 
         let effective_date =
             session_date.or_else(|| metrics.last_step_ms.and_then(local_date_from_ms));
-        let date_ymd = effective_date
-            .map(|date| date.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        if !date_ymd.is_empty() {
-            let day = daily_map
-                .entry(date_ymd.clone())
-                .or_insert_with(|| DailyUsagePoint {
-                    date_ymd: date_ymd.clone(),
-                    ..Default::default()
-                });
+        let date_ymd = if let Some(date) = effective_date {
+            let day = daily_map.entry(date).or_insert_with(|| DailyUsagePoint {
+                date_ymd: date.format("%Y-%m-%d").to_string(),
+                ..Default::default()
+            });
             day.session_count += 1;
             day.input_tokens = day.input_tokens.saturating_add(metrics.input_tokens);
             day.cached_tokens = day.cached_tokens.saturating_add(metrics.cached_tokens);
@@ -244,7 +239,10 @@ pub fn aggregate_usage_at(
             day.compaction_count = day
                 .compaction_count
                 .saturating_add(metrics.compaction_count);
-        }
+            day.date_ymd.clone()
+        } else {
+            String::new()
+        };
 
         add_breakdown(
             &mut model_map,
@@ -307,8 +305,9 @@ pub fn aggregate_usage_at(
         0.0
     };
 
-    let mut daily: Vec<DailyUsagePoint> = daily_map.into_values().collect();
-    daily.sort_by(|a, b| a.date_ymd.cmp(&b.date_ymd));
+    let mut daily_entries: Vec<(NaiveDate, DailyUsagePoint)> = daily_map.into_iter().collect();
+    daily_entries.sort_by_key(|(date, _)| *date);
+    let daily: Vec<DailyUsagePoint> = daily_entries.into_iter().map(|(_, point)| point).collect();
 
     let mut by_model: Vec<UsageBreakdownRow> = model_map.into_values().collect();
     sort_breakdown(&mut by_model);
