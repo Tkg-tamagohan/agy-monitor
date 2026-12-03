@@ -1440,3 +1440,120 @@ fn usage_13_project_scan_transition_preserves_root_result_pair_and_snapshot_reso
     }
     assert_eq!(*observed_mismatch.lock().unwrap(), None);
 }
+
+#[test]
+fn usage_14_daily_naive_date_key_preserves_sorted_ymd_and_omits_dateless() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("antigravity");
+
+    let c_late = "a1111111-1111-1111-1111-111111111111";
+    let c_early_1 = "a2222222-2222-2222-2222-222222222222";
+    let c_mid = "a3333333-3333-3333-3333-333333333333";
+    let c_early_2 = "a4444444-4444-4444-4444-444444444444";
+    let c_dateless = "a5555555-5555-5555-5555-555555555555";
+
+    write_transcript(&app_dir, c_late, &[planner_step(0, 300, 100, 30)]);
+    write_transcript(&app_dir, c_early_1, &[planner_step(0, 100, 40, 10)]);
+    write_transcript(&app_dir, c_mid, &[planner_step(0, 200, 80, 20)]);
+    write_transcript(&app_dir, c_early_2, &[planner_step(0, 150, 50, 15)]);
+    write_transcript(
+        &app_dir,
+        c_dateless,
+        &[serde_json::json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": 50,
+            "cache_read_tokens": 0,
+            "output_tokens": 5,
+            "content": "no timestamp"
+        })],
+    );
+
+    let mut by_id = HashMap::new();
+    by_id.insert(
+        c_late.to_string(),
+        make_summary(
+            c_late,
+            Surface::App,
+            &app_dir,
+            "p1",
+            "P1",
+            local_ms(2026, 11, 25, 10, 0, 0),
+        ),
+    );
+    by_id.insert(
+        c_early_1.to_string(),
+        make_summary(
+            c_early_1,
+            Surface::App,
+            &app_dir,
+            "p1",
+            "P1",
+            local_ms(2026, 11, 20, 9, 0, 0),
+        ),
+    );
+    by_id.insert(
+        c_mid.to_string(),
+        make_summary(
+            c_mid,
+            Surface::App,
+            &app_dir,
+            "p1",
+            "P1",
+            local_ms(2026, 11, 22, 12, 0, 0),
+        ),
+    );
+    by_id.insert(
+        c_early_2.to_string(),
+        make_summary(
+            c_early_2,
+            Surface::App,
+            &app_dir,
+            "p1",
+            "P1",
+            local_ms(2026, 11, 20, 18, 0, 0),
+        ),
+    );
+    by_id.insert(
+        c_dateless.to_string(),
+        make_summary(c_dateless, Surface::App, &app_dir, "p1", "P1", 0),
+    );
+
+    let index = SessionIndex {
+        by_id,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut cache = UsageCache::default();
+    let now = local_dt(2026, 11, 26, 12, 0, 0);
+
+    let report = aggregate_usage_at(
+        &index,
+        UsagePeriod::AllTime,
+        DEFAULT_MAX_USAGE_SESSIONS,
+        &mut cache,
+        &cancel,
+        now,
+    )
+    .unwrap();
+
+    assert_eq!(report.analyzed_sessions, 5);
+    assert_eq!(report.sessions.len(), 5);
+
+    let daily_dates: Vec<&str> = report.daily.iter().map(|d| d.date_ymd.as_str()).collect();
+    assert_eq!(daily_dates, vec!["2026-11-20", "2026-11-22", "2026-11-25"]);
+    assert_eq!(report.daily[0].session_count, 2);
+    assert_eq!(report.daily[0].input_tokens, 340);
+    assert_eq!(report.daily[0].cached_tokens, 90);
+    assert_eq!(report.daily[0].output_tokens, 25);
+    assert_eq!(report.daily[1].session_count, 1);
+    assert_eq!(report.daily[2].session_count, 1);
+
+    let dateless_row = report
+        .sessions
+        .iter()
+        .find(|s| s.conversation_id == c_dateless)
+        .expect("dateless session row present");
+    assert!(dateless_row.date_ymd.is_empty());
+}
