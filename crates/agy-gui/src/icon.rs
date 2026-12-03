@@ -78,6 +78,7 @@ pub fn load_app_icon() -> Arc<IconData> {
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
 

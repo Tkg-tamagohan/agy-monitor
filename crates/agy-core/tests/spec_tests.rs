@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -716,7 +718,7 @@ fn mon_01_poller_fingerprint_skip_commands_and_drop_join() {
         notify_clone.fetch_add(1, Ordering::SeqCst);
     }));
 
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // Wait for initial poll -> follow_latest=true selects newer_id
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -899,7 +901,7 @@ fn mon_02_db_busy_does_not_freeze_cache_key() {
 
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_millis(50);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // Wait for first poll (which hits db_busy)
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -1121,7 +1123,7 @@ fn mon_03_poller_populates_sidebar_model_labels_with_fingerprint_cache() {
 
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_millis(40);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline1 = Instant::now() + Duration::from_secs(6);
     while handle
@@ -1266,7 +1268,7 @@ fn mon_04_pbtxt_fallback_isolated_from_sidebar_model_cache() {
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_millis(60);
     cfg.follow_latest = false;
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // (a) Select session X without DB model: right pane uses pbtxt fallback, sidebar stays "".
     handle.send(MonitorCommand::SelectConversation(Some(id_x.to_string())));
@@ -1517,7 +1519,7 @@ fn mon_05_backfill_avoids_index_reloads_and_stops_on_busy_session() {
     cfg.notify = Some(Arc::new(move || {
         notify_clone.fetch_add(1, Ordering::SeqCst);
     }));
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
@@ -1704,7 +1706,7 @@ fn mon_06_backfill_keeps_fresh_selected_model_when_db_changes() {
             mutated_clone.store(true, Ordering::SeqCst);
         }
     }));
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while notify_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
@@ -2016,7 +2018,7 @@ fn mon_07_async_usage_and_customizations_refresh_and_drop_join() {
     drop(conn);
 
     let cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // Explicitly trigger async customization scan and verify snapshot update
     handle.send(MonitorCommand::RefreshCustomizations);
@@ -2123,7 +2125,7 @@ fn mon_08_refresh_now_and_rescan_update_realtime_customization_breakdown() {
 
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_secs(60);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -2256,7 +2258,7 @@ fn mon_09_refresh_usage_while_paused_includes_new_session() {
 
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_secs(60);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -2401,7 +2403,7 @@ fn model_03_unregistered_model_id_retained_without_polluting_cache() {
     let paths = GeminiPaths::from_gemini_dir(tmp.path().to_path_buf());
     let mut cfg = MonitorConfig::new(paths);
     cfg.poll_interval = Duration::from_secs(60);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -2685,7 +2687,7 @@ fn poll_01_set_poll_interval_clamps_and_polls() {
 
     let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
     cfg.poll_interval = Duration::from_secs(30);
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     let wait_for_poll_interval = |expected: Duration| {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);

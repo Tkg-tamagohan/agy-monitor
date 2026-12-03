@@ -250,7 +250,7 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
             if entry.name.is_empty()
                 && let Some(name) = projects_json.get(key)
             {
-                entry.name = name.clone();
+                entry.name.clone_from(name);
             }
             if entry.name.is_empty()
                 && let Some(pb) = row.workspace_paths.get(idx)
@@ -643,6 +643,7 @@ pub fn compute_effective_mtime_ms(
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use std::time::Duration;
 

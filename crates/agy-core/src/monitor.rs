@@ -160,7 +160,7 @@ enum Phase2Cmd {
 }
 
 impl MonitorHandle {
-    pub fn start(config: MonitorConfig) -> Self {
+    pub fn try_start(config: MonitorConfig) -> std::io::Result<Self> {
         let initial = MonitorSnapshot {
             follow_latest: config.follow_latest,
             poll_interval: config.poll_interval,
@@ -221,8 +221,7 @@ impl MonitorHandle {
                     poller_custom_gen,
                     poller_project_custom_gen,
                 );
-            })
-            .expect("failed to spawn monitor polling thread");
+            })?;
 
         let p2_snap = Arc::clone(&snapshot);
         let p2_breakdown = Arc::clone(&latest_breakdown);
@@ -230,7 +229,7 @@ impl MonitorHandle {
         let p2_poller_tx = tx.clone();
         let p2_index = Arc::clone(&latest_index);
         let p2_shutdown = Arc::clone(&shutdown_flag);
-        let phase2_thread = thread::Builder::new()
+        let phase2_thread = match thread::Builder::new()
             .name("agy-monitor-phase2".to_string())
             .spawn(move || {
                 run_phase2_worker(
@@ -247,10 +246,17 @@ impl MonitorHandle {
                     custom_gen,
                     project_custom_gen,
                 );
-            })
-            .expect("failed to spawn monitor phase2 worker");
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown_flag.store(true, Ordering::SeqCst);
+                let _ = tx.send(PollerMsg::Public(MonitorCommand::Shutdown));
+                let _ = thread.join();
+                return Err(err);
+            }
+        };
 
-        Self {
+        Ok(Self {
             tx,
             phase2_tx,
             shutdown_flag,
@@ -262,7 +268,7 @@ impl MonitorHandle {
             model_scan_count,
             thread: Some(thread),
             phase2_thread: Some(phase2_thread),
-        }
+        })
     }
 
     pub fn send(&self, cmd: MonitorCommand) {
@@ -312,7 +318,10 @@ impl Drop for MonitorHandle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn run_poller(
     config: MonitorConfig,
     rx: mpsc::Receiver<PollerMsg>,
@@ -598,7 +607,6 @@ fn dispatch_customizations_refresh(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_project_customizations_refresh(
     root: PathBuf,
     snapshot: &Arc<Mutex<MonitorSnapshot>>,
@@ -634,7 +642,10 @@ fn dispatch_project_customizations_refresh(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn run_phase2_worker(
     paths: GeminiPaths,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -787,7 +798,10 @@ enum CommandOutcome {
     Exit,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn apply_poller_msg(
     msg: PollerMsg,
     follow_latest: &mut bool,
@@ -837,7 +851,10 @@ fn apply_poller_msg(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn apply_command(
     cmd: MonitorCommand,
     follow_latest: &mut bool,
@@ -949,7 +966,10 @@ fn update_paused_state(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn analyze_selected_in_index(
     config: &MonitorConfig,
     index: &SessionIndex,
@@ -1050,7 +1070,10 @@ fn analyze_selected_in_index(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn reanalyze_selected_with_cached_index(
     config: &MonitorConfig,
     selected_id: Option<&str>,
@@ -1086,7 +1109,7 @@ fn reanalyze_selected_with_cached_index(
     let db_busy = index.db_busy || analysis_db_busy;
     let now = Utc::now();
     if let Ok(mut guard) = snapshot.lock() {
-        guard.analysis = cached_analysis.clone();
+        guard.analysis.clone_from(cached_analysis);
         guard.last_updated_at = Some(now);
         guard.last_error = last_error;
         guard.db_busy = db_busy;
@@ -1097,7 +1120,10 @@ fn reanalyze_selected_with_cached_index(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn perform_poll(
     config: &MonitorConfig,
     follow_latest: &mut bool,
@@ -1181,9 +1207,9 @@ fn perform_poll(
     }
     if let Ok(mut guard) = snapshot.lock() {
         guard.index = Arc::clone(&index);
-        guard.selected_id = selected_id.clone();
+        guard.selected_id.clone_from(selected_id);
         guard.selected_project_root = selected_project_root;
-        guard.analysis = cached_analysis.clone();
+        guard.analysis.clone_from(cached_analysis);
         guard.follow_latest = *follow_latest;
         guard.paused = paused;
         guard.last_updated_at = Some(now);
@@ -1200,7 +1226,10 @@ fn perform_poll(
     pending_backfill
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn perform_model_backfill_tick(
     config: &MonitorConfig,
     selected_id: Option<&str>,
@@ -1262,7 +1291,10 @@ fn perform_model_backfill_tick(
     has_more
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "監視ワーカー内部状態の引数構造体化は別 PR で対応する"
+)]
 fn populate_session_model_labels(
     index: &mut SessionIndex,
     selected_id: Option<&str>,
@@ -1423,7 +1455,7 @@ fn populate_session_model_labels(
 
     for (id, sum) in &mut index.by_id {
         if let Some(label) = resolved.get(id) {
-            sum.model_label = label.clone();
+            sum.model_label.clone_from(label);
         }
     }
     for node in &mut index.roots {

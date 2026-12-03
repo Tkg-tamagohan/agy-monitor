@@ -237,13 +237,14 @@ fn main() -> ExitCode {
         "Antigravity Monitor",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(AgyMonitorApp::new_with_overrides(
+            let app = AgyMonitorApp::try_new_with_overrides(
                 cc,
                 launch.paths,
                 launch.config_path,
                 launch.loaded,
                 launch.overrides,
-            )))
+            )?;
+            Ok(Box::new(app))
         }),
     );
 
@@ -257,6 +258,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use crate::config::save_config_to_path;

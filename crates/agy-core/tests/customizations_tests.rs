@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -689,9 +691,11 @@ Body.
 
     let mut large_paths_rule = String::from("---\npaths:\n");
     for i in 0..8000 {
-        large_paths_rule.push_str(&format!(
-            "  - crates/mod_{i:04}/some_reasonably_long_file.rs\n"
-        ));
+        use std::fmt::Write;
+        let _ = writeln!(
+            large_paths_rule,
+            "  - crates/mod_{i:04}/some_reasonably_long_file.rs"
+        );
     }
     large_paths_rule.push_str("---\n# Large Paths Rule\n");
     assert!(large_paths_rule.len() < 512 * 1024);
@@ -1704,7 +1708,7 @@ fn cust_18_project_scan_file_limit_and_workspace_key_resolution() {
     // Workspace key resolution: skips missing paths and picks first existing directory.
     let missing = tmp.path().join("does-not-exist");
     let resolved = resolve_project_root_from_workspace_keys(&[
-        "".to_string(),
+        String::new(),
         missing.to_string_lossy().to_string(),
         project.to_string_lossy().to_string(),
     ]);

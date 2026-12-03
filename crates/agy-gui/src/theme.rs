@@ -76,11 +76,6 @@ impl Palette {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn usage_color(&self, used_percent: f64) -> egui::Color32 {
-        self.usage_color_with_thresholds(used_percent, 70.0, 85.0)
-    }
-
     pub fn usage_color_with_thresholds(
         &self,
         used_percent: f64,
