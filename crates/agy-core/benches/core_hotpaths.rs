@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 
 use agy_core::analyzer::analyze_conversation;
-use agy_core::customizations::scan_customizations;
+use agy_core::customizations::{CustomizationKind, LoadTiming, scan_customizations};
 use agy_core::monitor::MonitorSnapshot;
 use agy_core::paths::GeminiPaths;
 use agy_core::sessions::load_session_index;
@@ -194,14 +194,18 @@ fn build_large_transcript_lines(step_count: usize) -> Vec<String> {
                 "tool_calls": [
                     {
                         "name": "read_file",
-                        "arguments": "{\"Path\":\"crates/agy-core/src/analyzer.rs\",\"StartLine\":1,\"EndLine\":120}"
+                        "args": {
+                            "Path": "crates/agy-core/src/analyzer.rs",
+                            "StartLine": 1,
+                            "EndLine": 120
+                        }
                     }
                 ]
             }),
             2 => serde_json::json!({
                 "step_index": i,
                 "source": "TOOL",
-                "type": "TOOL_RESULT",
+                "type": "GENERIC",
                 "status": "DONE",
                 "created_at": "2026-11-24T10:00:08Z",
                 "tool_name": "read_file",
@@ -216,7 +220,15 @@ fn build_large_transcript_lines(step_count: usize) -> Vec<String> {
                 "input_tokens": 14000 + (i as u64 * 10),
                 "cache_read_tokens": 11000 + (i as u64 * 8),
                 "output_tokens": 420,
-                "content": format!("ツール結果 {i} を踏まえて、次の変更案と検証手順を整理します。ベンチマーク計測が最優先です。")
+                "content": format!("ツール結果 {i} を踏まえて、次の変更案と検証手順を整理します。ベンチマーク計測が最優先です。"),
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "cargo test --workspace --locked"
+                        }
+                    }
+                ]
             }),
             _ => {
                 if i % 250 == 4 {
@@ -232,7 +244,7 @@ fn build_large_transcript_lines(step_count: usize) -> Vec<String> {
                     serde_json::json!({
                         "step_index": i,
                         "source": "TOOL",
-                        "type": "TOOL_RESULT",
+                        "type": "GENERIC",
                         "status": "DONE",
                         "created_at": "2026-11-24T10:00:15Z",
                         "tool_name": "run_command",
@@ -416,11 +428,11 @@ fn setup_customizations_fixture() -> TempDir {
 
     write_file_bytes(
         &g.join("antigravity").join("mcp_config.json"),
-        br#"{"mcpServers":{"srv_alpha":{"tools":{"alpha_search":{"eager":true}}}}}"#,
+        br#"{"mcpServers":{"srv_0":{"tools":{"tool_0_0":{"eager":true}}}}}"#,
     );
     write_file_bytes(
         &g.join("config").join("mcp_config.json"),
-        br#"{"mcpServers":{"srv_beta":{"tools":{"beta_query":{"eager":true}}}}}"#,
+        br#"{"mcpServers":{"srv_1":{"tools":{"tool_1_0":{"eager":true}}}}}"#,
     );
 
     for s in 0..4 {
@@ -504,6 +516,12 @@ fn bench_load_session_index_500(c: &mut Criterion) {
 fn bench_analyze_conversation_large(c: &mut Criterion) {
     let (tmp, conv_id) = setup_large_conversation_fixture();
     let app_data = tmp.path().join(".gemini").join("antigravity");
+    let sanity =
+        analyze_conversation(&app_data, &conv_id, None, None).expect("sanity analyze succeeds");
+    assert!(sanity.total_tool_calls > 0);
+    assert!(!sanity.heavy_tool_calls.is_empty());
+    assert!(sanity.buckets.tool_call_outputs > 0);
+
     c.bench_function("analyze_conversation_large", |b| {
         b.iter(|| {
             black_box(
@@ -547,6 +565,7 @@ fn bench_aggregate_usage_200(c: &mut Criterion) {
     )
     .expect("warm up usage cache");
     assert_eq!(warm_report.total_sessions, 200);
+    assert!(!warm_report.heavy_tools.is_empty());
 
     group.bench_function("warm", |b| {
         b.iter(|| {
@@ -607,6 +626,14 @@ fn bench_monitor_snapshot_clone(c: &mut Criterion) {
 fn bench_scan_customizations_bounded(c: &mut Criterion) {
     let tmp = setup_customizations_fixture();
     let paths = GeminiPaths::from_gemini_dir(tmp.path());
+    let sanity = scan_customizations(&paths);
+    assert!(sanity.items.iter().any(|item| {
+        item.kind == CustomizationKind::McpTool && item.timing == LoadTiming::Always
+    }));
+    assert!(sanity.items.iter().any(|item| {
+        item.kind == CustomizationKind::McpTool && item.timing == LoadTiming::Deferred
+    }));
+
     c.bench_function("scan_customizations_bounded", |b| {
         b.iter(|| black_box(scan_customizations(black_box(&paths))));
     });
