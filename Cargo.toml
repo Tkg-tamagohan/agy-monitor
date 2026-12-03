@@ -52,3 +52,10 @@ match_same_arms = "allow"
 struct_excessive_bools = "allow"
 similar_names = "allow"
 single_match_else = "allow"
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
