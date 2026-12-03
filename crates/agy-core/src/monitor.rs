@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,10 @@ use chrono::{DateTime, Utc};
 use crate::analyzer::{
     ConversationAnalysis, CustomizationBreakdown, analyze_conversation_with_meta_and_customizations,
 };
-use crate::customizations::{CustomizationInventory, scan_customizations_cancellable};
+use crate::customizations::{
+    CustomizationInventory, resolve_project_root_from_workspace_keys,
+    scan_customizations_cancellable, scan_project_customizations_cancellable,
+};
 use crate::fingerprint::{DbFingerprint, FileStamp, TranscriptFingerprint};
 use crate::models::detect_conversation_model_label_from_db;
 use crate::paths::GeminiPaths;
@@ -40,6 +44,7 @@ pub enum MonitorCommand {
     RefreshNow,
     RefreshUsage(UsagePeriod),
     RefreshCustomizations,
+    RefreshProjectCustomizations(PathBuf),
     Shutdown,
 }
 
@@ -47,6 +52,7 @@ pub enum MonitorCommand {
 pub struct MonitorSnapshot {
     pub index: SessionIndex,
     pub selected_id: Option<String>,
+    pub selected_project_root: Option<PathBuf>,
     pub analysis: Option<ConversationAnalysis>,
     pub follow_latest: bool,
     pub paused: bool,
@@ -59,6 +65,9 @@ pub struct MonitorSnapshot {
     pub usage_loading: bool,
     pub customizations: Option<CustomizationInventory>,
     pub customizations_loading: bool,
+    pub project_customizations: Option<CustomizationInventory>,
+    pub project_customizations_root: Option<PathBuf>,
+    pub project_customizations_loading: bool,
 }
 
 impl Default for MonitorSnapshot {
@@ -66,6 +75,7 @@ impl Default for MonitorSnapshot {
         Self {
             index: SessionIndex::default(),
             selected_id: None,
+            selected_project_root: None,
             analysis: None,
             follow_latest: true,
             paused: false,
@@ -78,6 +88,9 @@ impl Default for MonitorSnapshot {
             usage_loading: false,
             customizations: None,
             customizations_loading: false,
+            project_customizations: None,
+            project_customizations_root: None,
+            project_customizations_loading: false,
         }
     }
 }
@@ -120,6 +133,7 @@ pub struct MonitorHandle {
     shutdown_flag: Arc<AtomicBool>,
     usage_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     custom_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    project_custom_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     snapshot: Arc<Mutex<MonitorSnapshot>>,
     index_reload_count: Arc<AtomicU64>,
     model_scan_count: Arc<AtomicU64>,
@@ -134,6 +148,11 @@ enum Phase2Cmd {
         cancel: Arc<AtomicBool>,
     },
     RefreshCustomizations {
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    RefreshProjectCustomizations {
+        root: PathBuf,
         generation: u64,
         cancel: Arc<AtomicBool>,
     },
@@ -156,11 +175,13 @@ impl MonitorHandle {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let usage_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let custom_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+        let project_custom_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let latest_breakdown = Arc::new(Mutex::new(None::<CustomizationBreakdown>));
         let breakdown_version = Arc::new(AtomicU64::new(0));
         let latest_index = Arc::new(Mutex::new(None::<SessionIndex>));
         let usage_gen = Arc::new(AtomicU64::new(0));
         let custom_gen = Arc::new(AtomicU64::new(0));
+        let project_custom_gen = Arc::new(AtomicU64::new(0));
 
         let (tx, rx) = mpsc::channel::<PollerMsg>();
         let (phase2_tx, phase2_rx) = mpsc::channel::<Phase2Cmd>();
@@ -172,8 +193,10 @@ impl MonitorHandle {
         let poller_shutdown = Arc::clone(&shutdown_flag);
         let poller_usage_cancel = Arc::clone(&usage_cancel);
         let poller_custom_cancel = Arc::clone(&custom_cancel);
+        let poller_project_custom_cancel = Arc::clone(&project_custom_cancel);
         let poller_usage_gen = Arc::clone(&usage_gen);
         let poller_custom_gen = Arc::clone(&custom_gen);
+        let poller_project_custom_gen = Arc::clone(&project_custom_gen);
         let poller_config_paths = config.paths.clone();
         let poller_notify = config.notify.clone();
 
@@ -193,8 +216,10 @@ impl MonitorHandle {
                     poller_shutdown,
                     poller_usage_cancel,
                     poller_custom_cancel,
+                    poller_project_custom_cancel,
                     poller_usage_gen,
                     poller_custom_gen,
+                    poller_project_custom_gen,
                 );
             })
             .expect("failed to spawn monitor polling thread");
@@ -220,6 +245,7 @@ impl MonitorHandle {
                     p2_shutdown,
                     usage_gen,
                     custom_gen,
+                    project_custom_gen,
                 );
             })
             .expect("failed to spawn monitor phase2 worker");
@@ -230,6 +256,7 @@ impl MonitorHandle {
             shutdown_flag,
             usage_cancel,
             custom_cancel,
+            project_custom_cancel,
             snapshot,
             index_reload_count,
             model_scan_count,
@@ -251,6 +278,9 @@ impl MonitorHandle {
             guard.store(true, Ordering::SeqCst);
         }
         if let Ok(guard) = self.custom_cancel.lock() {
+            guard.store(true, Ordering::SeqCst);
+        }
+        if let Ok(guard) = self.project_custom_cancel.lock() {
             guard.store(true, Ordering::SeqCst);
         }
         let _ = self.phase2_tx.send(Phase2Cmd::Shutdown);
@@ -296,8 +326,10 @@ fn run_poller(
     shutdown_flag: Arc<AtomicBool>,
     usage_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     custom_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    project_custom_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     usage_gen: Arc<AtomicU64>,
     custom_gen: Arc<AtomicU64>,
+    project_custom_gen: Arc<AtomicU64>,
 ) {
     let mut follow_latest = config.follow_latest;
     let mut paused = false;
@@ -373,8 +405,10 @@ fn run_poller(
                         &shutdown_flag,
                         &usage_cancel,
                         &custom_cancel,
+                        &project_custom_cancel,
                         &usage_gen,
                         &custom_gen,
+                        &project_custom_gen,
                     ),
                     CommandOutcome::Exit
                 ) {
@@ -400,8 +434,10 @@ fn run_poller(
                             &shutdown_flag,
                             &usage_cancel,
                             &custom_cancel,
+                            &project_custom_cancel,
                             &usage_gen,
                             &custom_gen,
+                            &project_custom_gen,
                         ),
                         CommandOutcome::Exit
                     ) {
@@ -563,6 +599,42 @@ fn dispatch_customizations_refresh(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_project_customizations_refresh(
+    root: PathBuf,
+    snapshot: &Arc<Mutex<MonitorSnapshot>>,
+    notify: &Option<Arc<dyn Fn() + Send + Sync>>,
+    phase2_tx: &Sender<Phase2Cmd>,
+    shutdown_flag: &Arc<AtomicBool>,
+    project_custom_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
+    project_custom_gen: &Arc<AtomicU64>,
+) {
+    if shutdown_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    let generation = project_custom_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let next_cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = project_custom_cancel.lock() {
+        guard.store(true, Ordering::SeqCst);
+        *guard = Arc::clone(&next_cancel);
+        if shutdown_flag.load(Ordering::SeqCst) {
+            next_cancel.store(true, Ordering::SeqCst);
+            return;
+        }
+    }
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.project_customizations_loading = true;
+    }
+    if let Some(cb) = notify {
+        cb();
+    }
+    let _ = phase2_tx.send(Phase2Cmd::RefreshProjectCustomizations {
+        root,
+        generation,
+        cancel: next_cancel,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_phase2_worker(
     paths: GeminiPaths,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -575,6 +647,7 @@ fn run_phase2_worker(
     shutdown_flag: Arc<AtomicBool>,
     usage_gen: Arc<AtomicU64>,
     custom_gen: Arc<AtomicU64>,
+    project_custom_gen: Arc<AtomicU64>,
 ) {
     let mut usage_cache = UsageCache::new();
 
@@ -664,6 +737,47 @@ fn run_phase2_worker(
                     let _ = poller_tx.send(PollerMsg::BreakdownUpdated);
                 }
             }
+            Phase2Cmd::RefreshProjectCustomizations {
+                root,
+                generation,
+                cancel,
+            } => {
+                if shutdown_flag.load(Ordering::SeqCst)
+                    || cancel.load(Ordering::SeqCst)
+                    || project_custom_gen.load(Ordering::SeqCst) != generation
+                {
+                    continue;
+                }
+                let inv = if root.as_os_str().is_empty() {
+                    Some(CustomizationInventory {
+                        scan_warnings: vec![
+                            "プロジェクトルートが未選択のため走査をスキップしました".to_string(),
+                        ],
+                        ..Default::default()
+                    })
+                } else {
+                    scan_project_customizations_cancellable(&root, &cancel)
+                };
+                if shutdown_flag.load(Ordering::SeqCst)
+                    || project_custom_gen.load(Ordering::SeqCst) != generation
+                {
+                    continue;
+                }
+                if let Ok(mut guard) = snapshot.lock() {
+                    if let Some(inv_val) = inv {
+                        guard.project_customizations = Some(inv_val);
+                        guard.project_customizations_root = if root.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(root)
+                        };
+                    }
+                    guard.project_customizations_loading = false;
+                }
+                if let Some(cb) = &notify {
+                    cb();
+                }
+            }
         }
     }
 }
@@ -690,8 +804,10 @@ fn apply_poller_msg(
     shutdown_flag: &Arc<AtomicBool>,
     usage_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
     custom_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
+    project_custom_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
     usage_gen: &Arc<AtomicU64>,
     custom_gen: &Arc<AtomicU64>,
+    project_custom_gen: &Arc<AtomicU64>,
 ) -> CommandOutcome {
     match msg {
         PollerMsg::Public(cmd) => apply_command(
@@ -709,8 +825,10 @@ fn apply_poller_msg(
             shutdown_flag,
             usage_cancel,
             custom_cancel,
+            project_custom_cancel,
             usage_gen,
             custom_gen,
+            project_custom_gen,
         ),
         PollerMsg::BreakdownUpdated => {
             *reanalyze_cached = true;
@@ -735,8 +853,10 @@ fn apply_command(
     shutdown_flag: &Arc<AtomicBool>,
     usage_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
     custom_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
+    project_custom_cancel: &Arc<Mutex<Arc<AtomicBool>>>,
     usage_gen: &Arc<AtomicU64>,
     custom_gen: &Arc<AtomicU64>,
+    project_custom_gen: &Arc<AtomicU64>,
 ) -> CommandOutcome {
     match cmd {
         MonitorCommand::SelectConversation(id) => {
@@ -796,6 +916,17 @@ fn apply_command(
                 shutdown_flag,
                 custom_cancel,
                 custom_gen,
+            );
+        }
+        MonitorCommand::RefreshProjectCustomizations(root) => {
+            dispatch_project_customizations_refresh(
+                root,
+                snapshot,
+                notify,
+                phase2_tx,
+                shutdown_flag,
+                project_custom_cancel,
+                project_custom_gen,
             );
         }
         MonitorCommand::Shutdown => return CommandOutcome::Exit,
@@ -1039,6 +1170,10 @@ fn perform_poll(
 
     let db_busy = index.db_busy || analysis_db_busy;
     let now = Utc::now();
+    let selected_project_root = selected_id
+        .as_deref()
+        .and_then(|id| index.by_id.get(id))
+        .and_then(|s| resolve_project_root_from_workspace_keys(&s.workspace_keys));
 
     if let Ok(mut guard) = latest_index.lock() {
         *guard = Some(index.clone());
@@ -1046,6 +1181,7 @@ fn perform_poll(
     if let Ok(mut guard) = snapshot.lock() {
         guard.index = index.clone();
         guard.selected_id = selected_id.clone();
+        guard.selected_project_root = selected_project_root;
         guard.analysis = cached_analysis.clone();
         guard.follow_latest = *follow_latest;
         guard.paused = paused;

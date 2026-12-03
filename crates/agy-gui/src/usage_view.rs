@@ -1,9 +1,14 @@
+use std::path::{Path, PathBuf};
+
 use agy_core::analyzer::CustomizationBreakdown;
 use agy_core::customizations::{
     CustomizationInventory, CustomizationItem, CustomizationKind, LoadTiming,
 };
-use agy_core::usage::{DailyUsagePoint, UsageBreakdownRow, UsagePeriod, UsageReport};
-use chrono::{Days, NaiveDate};
+use agy_core::usage::{
+    AggregatedToolUsage, DailyUsagePoint, UsageBreakdownRow, UsagePeriod, UsageReport,
+    UsageSessionRow,
+};
+use chrono::{Days, Local, NaiveDate};
 use eframe::egui;
 use egui_plot::{Corner, HoverPosition, Legend, Line, Plot, PlotPoints, Points};
 
@@ -15,12 +20,60 @@ pub enum Phase2SubTab {
     Customizations,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakdownSortColumn {
+    Label,
+    Sessions,
+    InputTokens,
+    CachedTokens,
+    OutputTokens,
+    Compactions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakdownSortState {
+    pub column: BreakdownSortColumn,
+    pub ascending: bool,
+}
+
+impl Default for BreakdownSortState {
+    fn default() -> Self {
+        Self {
+            column: BreakdownSortColumn::InputTokens,
+            ascending: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrilldownTarget {
+    Model { key: String, label: String },
+    Project { key: String, label: String },
+    Surface { key: String, label: String },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectScanContext<'a> {
+    pub selected_project_root: Option<&'a Path>,
+    pub project_customizations: Option<&'a CustomizationInventory>,
+    pub project_customizations_root: Option<&'a Path>,
+    pub project_customizations_loading: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct UsageViewState {
     pub sub_tab: Phase2SubTab,
     pub selected_period: UsagePeriod,
+    pub custom_range_active: bool,
+    pub custom_start_input: String,
+    pub custom_end_input: String,
+    pub custom_range_error: Option<String>,
     pub project_filter: String,
     pub selected_project_key: Option<String>,
+    pub model_sort: BreakdownSortState,
+    pub project_sort: BreakdownSortState,
+    pub surface_sort: BreakdownSortState,
+    pub drilldown: Option<DrilldownTarget>,
     pub customization_search: String,
     pub timing_filter: Option<LoadTiming>,
     pub kind_filter: Option<CustomizationKind>,
@@ -31,8 +84,16 @@ impl Default for UsageViewState {
         Self {
             sub_tab: Phase2SubTab::UsageStats,
             selected_period: UsagePeriod::Last7Days,
+            custom_range_active: false,
+            custom_start_input: String::new(),
+            custom_end_input: String::new(),
+            custom_range_error: None,
             project_filter: String::new(),
             selected_project_key: None,
+            model_sort: BreakdownSortState::default(),
+            project_sort: BreakdownSortState::default(),
+            surface_sort: BreakdownSortState::default(),
+            drilldown: None,
             customization_search: String::new(),
             timing_filter: None,
             kind_filter: None,
@@ -53,6 +114,8 @@ pub struct UsageViewActions {
     pub refresh_usage: Option<UsagePeriod>,
     pub refresh_customizations: bool,
     pub export_action: Option<UsageExportAction>,
+    pub refresh_project_customizations: Option<PathBuf>,
+    pub select_conversation: Option<String>,
 }
 
 const ALL_PERIODS: [UsagePeriod; 4] = [
@@ -62,14 +125,79 @@ const ALL_PERIODS: [UsagePeriod; 4] = [
     UsagePeriod::AllTime,
 ];
 
-const ALL_KINDS: [CustomizationKind; 5] = [
+const ALL_KINDS: [CustomizationKind; 6] = [
     CustomizationKind::McpTool,
     CustomizationKind::McpInstruction,
     CustomizationKind::RuleFile,
     CustomizationKind::SkillIndex,
     CustomizationKind::CustomAgent,
+    CustomizationKind::HookConfig,
 ];
 
+pub fn validate_custom_date_range(
+    start_raw: &str,
+    end_raw: &str,
+) -> Result<(NaiveDate, NaiveDate), String> {
+    let start_trimmed = start_raw.trim();
+    let end_trimmed = end_raw.trim();
+    let start = NaiveDate::parse_from_str(start_trimmed, "%Y-%m-%d")
+        .map_err(|_| "開始日は YYYY-MM-DD 形式で入力してください".to_string())?;
+    let end = NaiveDate::parse_from_str(end_trimmed, "%Y-%m-%d")
+        .map_err(|_| "終了日は YYYY-MM-DD 形式で入力してください".to_string())?;
+    if start > end {
+        return Err("開始日は終了日以前の日付を指定してください".to_string());
+    }
+    Ok((start, end))
+}
+
+pub fn toggle_breakdown_sort(state: &mut BreakdownSortState, column: BreakdownSortColumn) {
+    if state.column == column {
+        state.ascending = !state.ascending;
+    } else {
+        state.column = column;
+        state.ascending = matches!(column, BreakdownSortColumn::Label);
+    }
+}
+
+pub fn sort_breakdown_rows(
+    rows: &[UsageBreakdownRow],
+    sort: BreakdownSortState,
+) -> Vec<&UsageBreakdownRow> {
+    let mut out: Vec<&UsageBreakdownRow> = rows.iter().collect();
+    out.sort_by(|a, b| {
+        let ord = match sort.column {
+            BreakdownSortColumn::Label => {
+                let al = if a.label.is_empty() { &a.key } else { &a.label };
+                let bl = if b.label.is_empty() { &b.key } else { &b.label };
+                al.to_lowercase().cmp(&bl.to_lowercase())
+            }
+            BreakdownSortColumn::Sessions => a.session_count.cmp(&b.session_count),
+            BreakdownSortColumn::InputTokens => a.input_tokens.cmp(&b.input_tokens),
+            BreakdownSortColumn::CachedTokens => a.cached_tokens.cmp(&b.cached_tokens),
+            BreakdownSortColumn::OutputTokens => a.output_tokens.cmp(&b.output_tokens),
+            BreakdownSortColumn::Compactions => a.compaction_count.cmp(&b.compaction_count),
+        };
+        let directed = if sort.ascending { ord } else { ord.reverse() };
+        directed.then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+pub fn filter_drilldown_sessions<'a>(
+    sessions: &'a [UsageSessionRow],
+    target: &DrilldownTarget,
+) -> Vec<&'a UsageSessionRow> {
+    sessions
+        .iter()
+        .filter(|s| match target {
+            DrilldownTarget::Model { key, .. } => s.model_key == *key,
+            DrilldownTarget::Project { key, .. } => s.project_key == *key,
+            DrilldownTarget::Surface { key, .. } => s.surface_label == *key,
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub fn render_usage_phase2(
     ui: &mut egui::Ui,
     state: &mut UsageViewState,
@@ -77,6 +205,29 @@ pub fn render_usage_phase2(
     usage_loading: bool,
     customizations: Option<&CustomizationInventory>,
     customizations_loading: bool,
+    palette: &Palette,
+) -> UsageViewActions {
+    render_usage_phase2_with_project(
+        ui,
+        state,
+        usage_report,
+        usage_loading,
+        customizations,
+        customizations_loading,
+        ProjectScanContext::default(),
+        palette,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_usage_phase2_with_project(
+    ui: &mut egui::Ui,
+    state: &mut UsageViewState,
+    usage_report: Option<&UsageReport>,
+    usage_loading: bool,
+    customizations: Option<&CustomizationInventory>,
+    customizations_loading: bool,
+    project_ctx: ProjectScanContext<'_>,
     palette: &Palette,
 ) -> UsageViewActions {
     let mut actions = UsageViewActions::default();
@@ -111,6 +262,7 @@ pub fn render_usage_phase2(
                     state,
                     customizations,
                     customizations_loading,
+                    project_ctx,
                     palette,
                     &mut actions,
                 );
@@ -130,12 +282,31 @@ fn render_usage_stats_view(
 ) {
     ui.horizontal_wrapped(|ui| {
         for period in ALL_PERIODS {
+            let selected = !state.custom_range_active && state.selected_period == period;
             if ui
-                .selectable_label(state.selected_period == period, period_label(period))
+                .selectable_label(selected, period_label(period))
                 .clicked()
             {
+                state.custom_range_active = false;
+                state.custom_range_error = None;
                 state.selected_period = period;
+                state.drilldown = None;
                 actions.refresh_usage = Some(period);
+            }
+        }
+
+        if ui
+            .selectable_label(state.custom_range_active, "任意範囲")
+            .clicked()
+        {
+            state.custom_range_active = true;
+            if state.custom_start_input.trim().is_empty()
+                && state.custom_end_input.trim().is_empty()
+            {
+                let today = Local::now().date_naive();
+                let start = today.checked_sub_days(Days::new(6)).unwrap_or(today);
+                state.custom_start_input = start.format("%Y-%m-%d").to_string();
+                state.custom_end_input = today.format("%Y-%m-%d").to_string();
             }
         }
 
@@ -145,7 +316,23 @@ fn render_usage_stats_view(
             .add_enabled(!usage_loading, egui::Button::new("再集計"))
             .clicked()
         {
-            actions.refresh_usage = Some(state.selected_period);
+            if state.custom_range_active {
+                match validate_custom_date_range(&state.custom_start_input, &state.custom_end_input)
+                {
+                    Ok((start, end)) => {
+                        state.custom_range_error = None;
+                        let period = UsagePeriod::CustomRange { start, end };
+                        state.selected_period = period;
+                        state.drilldown = None;
+                        actions.refresh_usage = Some(period);
+                    }
+                    Err(err) => {
+                        state.custom_range_error = Some(err);
+                    }
+                }
+            } else {
+                actions.refresh_usage = Some(state.selected_period);
+            }
         }
 
         ui.separator();
@@ -189,6 +376,55 @@ fn render_usage_stats_view(
             );
         }
     });
+
+    if state.custom_range_active {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("開始日:")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.custom_start_input)
+                    .id_salt("usage_custom_start_input")
+                    .hint_text("YYYY-MM-DD")
+                    .desired_width(96.0),
+            );
+            ui.label(
+                egui::RichText::new("終了日:")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.custom_end_input)
+                    .id_salt("usage_custom_end_input")
+                    .hint_text("YYYY-MM-DD")
+                    .desired_width(96.0),
+            );
+            if ui
+                .add_enabled(!usage_loading, egui::Button::new("適用"))
+                .clicked()
+            {
+                match validate_custom_date_range(&state.custom_start_input, &state.custom_end_input)
+                {
+                    Ok((start, end)) => {
+                        state.custom_range_error = None;
+                        let period = UsagePeriod::CustomRange { start, end };
+                        state.selected_period = period;
+                        state.drilldown = None;
+                        actions.refresh_usage = Some(period);
+                    }
+                    Err(err) => {
+                        state.custom_range_error = Some(err);
+                    }
+                }
+            }
+        });
+        if let Some(err) = &state.custom_range_error {
+            ui.label(egui::RichText::new(err).small().color(palette.danger));
+        }
+    }
 
     ui.add_space(6.0);
 
@@ -303,40 +539,95 @@ fn render_usage_stats_view(
     render_daily_plot(ui, &report.daily, palette);
 
     ui.add_space(10.0);
-    render_breakdown_table(
+    if let Some((key, label)) = render_breakdown_table(
         ui,
         "モデル別内訳",
         "モデル",
         "usage_model_table",
         &report.by_model,
+        &mut state.model_sort,
+        match &state.drilldown {
+            Some(DrilldownTarget::Model { key, .. }) => Some(key.as_str()),
+            _ => None,
+        },
         None,
         "",
         palette,
-    );
+    ) {
+        let next = DrilldownTarget::Model { key, label };
+        if state.drilldown.as_ref() == Some(&next) {
+            state.drilldown = None;
+        } else {
+            state.drilldown = Some(next);
+        }
+    }
 
     ui.add_space(8.0);
-    render_breakdown_table(
+    if let Some((key, label)) = render_breakdown_table(
         ui,
         "プロジェクト別内訳",
         "プロジェクト",
         "usage_project_table",
         &report.by_project,
+        &mut state.project_sort,
+        match &state.drilldown {
+            Some(DrilldownTarget::Project { key, .. }) => Some(key.as_str()),
+            _ => None,
+        },
         state.selected_project_key.as_deref(),
         &state.project_filter,
         palette,
-    );
+    ) {
+        let next = DrilldownTarget::Project { key, label };
+        if state.drilldown.as_ref() == Some(&next) {
+            state.drilldown = None;
+        } else {
+            state.drilldown = Some(next);
+        }
+    }
 
     ui.add_space(8.0);
-    render_breakdown_table(
+    if let Some((key, label)) = render_breakdown_table(
         ui,
         "サーフェス別内訳",
         "サーフェス",
         "usage_surface_table",
         &report.by_surface,
+        &mut state.surface_sort,
+        match &state.drilldown {
+            Some(DrilldownTarget::Surface { key, .. }) => Some(key.as_str()),
+            _ => None,
+        },
         None,
         "",
         palette,
-    );
+    ) {
+        let next = DrilldownTarget::Surface { key, label };
+        if state.drilldown.as_ref() == Some(&next) {
+            state.drilldown = None;
+        } else {
+            state.drilldown = Some(next);
+        }
+    }
+
+    if let Some(target) = state.drilldown.clone() {
+        ui.add_space(10.0);
+        let mut close_drilldown = false;
+        render_drilldown_sessions(
+            ui,
+            &target,
+            &report.sessions,
+            palette,
+            actions,
+            &mut close_drilldown,
+        );
+        if close_drilldown {
+            state.drilldown = None;
+        }
+    }
+
+    ui.add_space(10.0);
+    render_heavy_tools_table(ui, &report.heavy_tools, palette);
 }
 
 fn render_usage_kpis(ui: &mut egui::Ui, report: &UsageReport, palette: &Palette) {
@@ -625,6 +916,24 @@ fn render_daily_plot(ui: &mut egui::Ui, daily: &[DailyUsagePoint], palette: &Pal
         });
 }
 
+fn render_sort_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    column: BreakdownSortColumn,
+    sort: &mut BreakdownSortState,
+) {
+    let text = if sort.column == column {
+        let arrow = if sort.ascending { "▲" } else { "▼" };
+        format!("{label} {arrow}")
+    } else {
+        label.to_string()
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).strong()).frame(false);
+    if ui.add(btn).clicked() {
+        toggle_breakdown_sort(sort, column);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_breakdown_table(
     ui: &mut egui::Ui,
@@ -632,10 +941,13 @@ fn render_breakdown_table(
     key_col_header: &str,
     id_salt: &str,
     rows: &[UsageBreakdownRow],
+    sort: &mut BreakdownSortState,
+    active_drilldown_key: Option<&str>,
     selected_project_key: Option<&str>,
     project_filter: &str,
     palette: &Palette,
-) {
+) -> Option<(String, String)> {
+    let mut clicked_row: Option<(String, String)> = None;
     let selected_key = selected_project_key
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -645,10 +957,12 @@ fn render_breakdown_table(
         project_filter.trim().to_lowercase()
     };
     let has_filter = selected_key.is_some() || !query.is_empty();
+    let sorted_rows = sort_breakdown_rows(rows, *sort);
     let matched_count = if !has_filter {
-        rows.len()
+        sorted_rows.len()
     } else {
-        rows.iter()
+        sorted_rows
+            .iter()
             .filter(|r| row_matches_project_filter(r, selected_key, &query))
             .count()
     };
@@ -662,6 +976,11 @@ fn render_breakdown_table(
                     .color(palette.accent),
             );
         }
+        ui.label(
+            egui::RichText::new("（ヘッダーでソート・行クリックでドリルダウン）")
+                .small()
+                .color(palette.text_muted),
+        );
     });
 
     if rows.is_empty() {
@@ -670,7 +989,7 @@ fn render_breakdown_table(
                 .small()
                 .color(palette.text_muted),
         );
-        return;
+        return None;
     }
 
     if has_filter && matched_count == 0 {
@@ -679,7 +998,7 @@ fn render_breakdown_table(
                 .small()
                 .color(palette.text_muted),
         );
-        return;
+        return None;
     }
 
     egui::ScrollArea::horizontal()
@@ -691,36 +1010,40 @@ fn render_breakdown_table(
                 .num_columns(6)
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
-                    ui.strong(key_col_header);
-                    ui.strong("セッション");
-                    ui.strong("入力");
-                    ui.strong("キャッシュ");
-                    ui.strong("出力");
-                    ui.strong("圧縮");
+                    render_sort_header(ui, key_col_header, BreakdownSortColumn::Label, sort);
+                    render_sort_header(ui, "セッション", BreakdownSortColumn::Sessions, sort);
+                    render_sort_header(ui, "入力", BreakdownSortColumn::InputTokens, sort);
+                    render_sort_header(ui, "キャッシュ", BreakdownSortColumn::CachedTokens, sort);
+                    render_sort_header(ui, "出力", BreakdownSortColumn::OutputTokens, sort);
+                    render_sort_header(ui, "圧縮", BreakdownSortColumn::Compactions, sort);
                     ui.end_row();
 
-                    for row in rows {
+                    for row in sorted_rows {
                         let is_match =
                             has_filter && row_matches_project_filter(row, selected_key, &query);
                         if has_filter && !is_match {
                             continue;
                         }
+                        let is_selected = active_drilldown_key == Some(row.key.as_str());
                         let label_text = if row.label.is_empty() {
                             &row.key
                         } else {
                             &row.label
                         };
-                        let label_color = if is_match {
+                        let label_color = if is_selected || is_match {
                             palette.accent
                         } else {
                             palette.text_primary
                         };
                         let mut rich =
                             egui::RichText::new(truncate_ui(label_text, 40)).color(label_color);
-                        if is_match {
+                        if is_selected || is_match {
                             rich = rich.strong();
                         }
-                        let resp = ui.label(rich);
+                        let resp = ui.selectable_label(is_selected, rich);
+                        if resp.clicked() {
+                            clicked_row = Some((row.key.clone(), label_text.to_string()));
+                        }
                         if !row.key.is_empty() && row.key != row.label {
                             resp.on_hover_text(&row.key);
                         }
@@ -734,6 +1057,167 @@ fn render_breakdown_table(
                     }
                 });
         });
+
+    clicked_row
+}
+
+fn render_drilldown_sessions(
+    ui: &mut egui::Ui,
+    target: &DrilldownTarget,
+    sessions: &[UsageSessionRow],
+    palette: &Palette,
+    actions: &mut UsageViewActions,
+    close_drilldown: &mut bool,
+) {
+    let matched = filter_drilldown_sessions(sessions, target);
+    let (kind_name, label) = match target {
+        DrilldownTarget::Model { label, .. } => ("モデル", label.as_str()),
+        DrilldownTarget::Project { label, .. } => ("プロジェクト", label.as_str()),
+        DrilldownTarget::Surface { label, .. } => ("サーフェス", label.as_str()),
+    };
+
+    egui::Frame::group(ui.style())
+        .fill(palette.bg_card)
+        .stroke(egui::Stroke::new(1.0, palette.accent))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(60.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "ドリルダウン: {kind_name}「{}」 ({} 件)",
+                        truncate_ui(label, 36),
+                        matched.len()
+                    ))
+                    .strong()
+                    .color(palette.accent),
+                );
+                if ui.small_button("閉じる").clicked() {
+                    *close_drilldown = true;
+                }
+            });
+
+            if matched.is_empty() {
+                ui.label(
+                    egui::RichText::new("該当するセッションはありません")
+                        .small()
+                        .color(palette.text_muted),
+                );
+                return;
+            }
+
+            ui.add_space(4.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("usage_drilldown_hscroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("usage_drilldown_table")
+                        .striped(true)
+                        .num_columns(7)
+                        .spacing([10.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.strong("日付");
+                            ui.strong("セッション");
+                            ui.strong("モデル");
+                            ui.strong("入力");
+                            ui.strong("キャッシュ");
+                            ui.strong("出力");
+                            ui.strong("圧縮");
+                            ui.end_row();
+
+                            for sess in matched {
+                                ui.monospace(if sess.date_ymd.is_empty() {
+                                    "-"
+                                } else {
+                                    &sess.date_ymd
+                                });
+                                let resp = ui
+                                    .selectable_label(
+                                        false,
+                                        egui::RichText::new(truncate_ui(&sess.title, 36))
+                                            .color(palette.accent),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\nクリックしてリアルタイム監視へ遷移",
+                                        sess.conversation_id
+                                    ));
+                                if resp.clicked() {
+                                    actions.select_conversation =
+                                        Some(sess.conversation_id.clone());
+                                }
+                                ui.label(
+                                    egui::RichText::new(truncate_ui(&sess.model_label, 24))
+                                        .color(palette.text_muted),
+                                );
+                                ui.monospace(format_tokens(sess.input_tokens));
+                                ui.monospace(format_tokens(sess.cached_tokens));
+                                ui.monospace(format_tokens(sess.output_tokens));
+                                ui.monospace(sess.compaction_count.to_string());
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+}
+
+fn render_heavy_tools_table(
+    ui: &mut egui::Ui,
+    heavy_tools: &[AggregatedToolUsage],
+    palette: &Palette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("期間横断 重いツール Top 15").strong());
+        if !heavy_tools.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "(上位 {} / {} 種別)",
+                    heavy_tools.len().min(15),
+                    heavy_tools.len()
+                ))
+                .small()
+                .color(palette.text_muted),
+            );
+        }
+        ui.label(
+            egui::RichText::new("※各セッション上位 15 呼び出しを集約")
+                .small()
+                .color(palette.text_muted),
+        );
+    });
+
+    if heavy_tools.is_empty() {
+        ui.label(
+            egui::RichText::new("重いツール呼び出しの記録はありません")
+                .small()
+                .color(palette.text_muted),
+        );
+        return;
+    }
+
+    egui::ScrollArea::horizontal()
+        .id_salt("usage_heavy_tools_hscroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new("usage_heavy_tools_table")
+                .striped(true)
+                .num_columns(4)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("ツール名");
+                    ui.strong("呼出回数");
+                    ui.strong("対象セッション");
+                    ui.strong("推定トークン");
+                    ui.end_row();
+
+                    for tool in heavy_tools.iter().take(15) {
+                        ui.label(truncate_ui(&tool.tool_name, 42));
+                        ui.monospace(tool.call_count.to_string());
+                        ui.monospace(tool.session_count.to_string());
+                        ui.monospace(format_tokens(tool.total_tokens));
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 fn render_customizations_view(
@@ -741,6 +1225,7 @@ fn render_customizations_view(
     state: &mut UsageViewState,
     customizations: Option<&CustomizationInventory>,
     customizations_loading: bool,
+    project_ctx: ProjectScanContext<'_>,
     palette: &Palette,
     actions: &mut UsageViewActions,
 ) {
@@ -789,6 +1274,10 @@ fn render_customizations_view(
             "棚卸しデータがありません（「再スキャン」で取得できます）"
         };
         ui.label(egui::RichText::new(msg).color(palette.text_muted));
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        render_project_customizations_section(ui, project_ctx, palette, actions);
         return;
     };
 
@@ -848,6 +1337,7 @@ fn render_customizations_view(
                                 CustomizationKind::RuleFile => palette.ok,
                                 CustomizationKind::SkillIndex => palette.bucket_thinking,
                                 CustomizationKind::CustomAgent => palette.warn,
+                                CustomizationKind::HookConfig => palette.danger,
                             };
                             ui.label(egui::RichText::new(kind_label(item.kind)).color(kind_color));
 
@@ -883,6 +1373,138 @@ fn render_customizations_view(
         .default_open(false)
         .show(ui, |ui| {
             for warning in &inv.scan_warnings {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(warning)
+                            .small()
+                            .color(palette.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(6.0);
+    render_project_customizations_section(ui, project_ctx, palette, actions);
+}
+
+fn render_project_customizations_section(
+    ui: &mut egui::Ui,
+    project_ctx: ProjectScanContext<'_>,
+    palette: &Palette,
+    actions: &mut UsageViewActions,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("プロジェクト側カスタマイズ（オプトイン）").strong());
+        let can_scan = project_ctx.selected_project_root.is_some()
+            && !project_ctx.project_customizations_loading;
+        if ui
+            .add_enabled(can_scan, egui::Button::new("選択プロジェクトを走査"))
+            .clicked()
+            && let Some(root) = project_ctx.selected_project_root
+        {
+            actions.refresh_project_customizations = Some(root.to_path_buf());
+        }
+        if project_ctx.project_customizations_loading {
+            ui.spinner();
+            ui.label(
+                egui::RichText::new("プロジェクト走査中...")
+                    .small()
+                    .color(palette.text_muted),
+            );
+        }
+    });
+
+    if let Some(root) = project_ctx.selected_project_root {
+        ui.label(
+            egui::RichText::new(format!("対象ルート: {}", root.display()))
+                .small()
+                .color(palette.text_muted),
+        );
+    } else {
+        ui.label(
+            egui::RichText::new(
+                "選択中セッションに実在するプロジェクトルートがありません（リアルタイム監視タブでセッションを選択してください）",
+            )
+            .small()
+            .color(palette.text_muted),
+        );
+    }
+
+    let Some(proj_inv) = project_ctx.project_customizations else {
+        return;
+    };
+
+    ui.add_space(4.0);
+    let scanned_root_label = project_ctx
+        .project_customizations_root
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    ui.label(
+        egui::RichText::new(format!(
+            "最終走査結果 ({}): {} 件",
+            scanned_root_label,
+            proj_inv.items.len()
+        ))
+        .small()
+        .color(palette.accent),
+    );
+
+    if proj_inv.items.is_empty() {
+        ui.label(
+            egui::RichText::new("プロジェクト固有のカスタマイズ項目は検出されませんでした")
+                .small()
+                .color(palette.text_muted),
+        );
+    } else {
+        egui::ScrollArea::horizontal()
+            .id_salt("project_custom_items_hscroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("project_custom_items_table")
+                    .striped(true)
+                    .num_columns(5)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("名前");
+                        ui.strong("種別");
+                        ui.strong("タイミング");
+                        ui.strong("ソース");
+                        ui.strong("推定トークン");
+                        ui.end_row();
+
+                        for item in &proj_inv.items {
+                            let path_text = item.path.display().to_string();
+                            ui.label(truncate_ui(&item.name, 40))
+                                .on_hover_text(&path_text);
+                            ui.label(kind_label(item.kind));
+                            ui.label(timing_label(item.timing));
+                            ui.label(
+                                egui::RichText::new(truncate_ui(&item.source, 24))
+                                    .color(palette.text_muted),
+                            );
+                            ui.monospace(format_tokens(item.estimated_tokens));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    if !proj_inv.scan_warnings.is_empty() {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            egui::RichText::new(format!(
+                "プロジェクト走査警告 ({} 件)",
+                proj_inv.scan_warnings.len()
+            ))
+            .color(palette.warn),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            for warning in &proj_inv.scan_warnings {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(warning)
@@ -1097,6 +1719,7 @@ fn period_label(period: UsagePeriod) -> &'static str {
         UsagePeriod::Last7Days => "7日間",
         UsagePeriod::Last30Days => "30日間",
         UsagePeriod::AllTime => "全期間",
+        UsagePeriod::CustomRange { .. } => "任意範囲",
     }
 }
 
@@ -1107,6 +1730,7 @@ fn kind_label(kind: CustomizationKind) -> &'static str {
         CustomizationKind::RuleFile => "ルール",
         CustomizationKind::SkillIndex => "スキル索引",
         CustomizationKind::CustomAgent => "エージェント",
+        CustomizationKind::HookConfig => "フック設定",
     }
 }
 
@@ -1244,6 +1868,8 @@ mod tests {
                 output_tokens: 85_000,
                 compaction_count: 4,
             }],
+            heavy_tools: vec![],
+            sessions: vec![],
             truncated,
         }
     }
@@ -2017,5 +2643,330 @@ mod tests {
                 && texts_after.iter().any(|(t, _, _)| t == "300.0k"),
             "all projects must be visible again after selecting 'すべて'"
         );
+    }
+
+    #[test]
+    fn gui_16_custom_date_range_validation() {
+        let ok = validate_custom_date_range("2026-11-01", "2026-11-15").unwrap();
+        assert_eq!(
+            ok,
+            (
+                NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()
+            )
+        );
+        assert!(validate_custom_date_range("2026-11-20", "2026-11-15").is_err());
+        assert!(validate_custom_date_range("bad-date", "2026-11-15").is_err());
+        assert!(validate_custom_date_range("2026-11-01", "").is_err());
+
+        // Clicking "適用" with reversed range shows error and does not emit refresh_usage.
+        let report = sample_usage_report(false);
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let viewport = egui::vec2(640.0, 900.0);
+
+        let mut state = UsageViewState {
+            sub_tab: Phase2SubTab::UsageStats,
+            custom_range_active: true,
+            custom_start_input: "2026-11-20".to_string(),
+            custom_end_input: "2026-11-10".to_string(),
+            ..Default::default()
+        };
+
+        let mut frame_time = 0.0_f64;
+        let mut run_frame = |state: &mut UsageViewState, events: Vec<egui::Event>| {
+            frame_time += 0.05;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                time: Some(frame_time),
+                events,
+                ..Default::default()
+            };
+            let mut actions = UsageViewActions::default();
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    actions =
+                        render_usage_phase2(ui, state, Some(&report), false, None, false, &palette);
+                });
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            (texts, actions)
+        };
+
+        let (texts, _) = run_frame(&mut state, vec![]);
+        let apply_pos = texts
+            .iter()
+            .find(|(t, _, _)| t == "適用")
+            .expect("apply button must be visible in custom range mode")
+            .1
+            .center();
+        let (_, actions_err) = run_frame(&mut state, click_events(apply_pos));
+        assert!(actions_err.refresh_usage.is_none());
+        assert!(state.custom_range_error.is_some());
+
+        // Fix dates and click "適用" again -> emits UsagePeriod::CustomRange.
+        state.custom_start_input = "2026-11-01".to_string();
+        state.custom_end_input = "2026-11-10".to_string();
+        let (_, _) = run_frame(&mut state, vec![]);
+        let (_, actions_ok) = run_frame(&mut state, click_events(apply_pos));
+        assert_eq!(
+            actions_ok.refresh_usage,
+            Some(UsagePeriod::CustomRange {
+                start: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                end: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            })
+        );
+        assert!(state.custom_range_error.is_none());
+    }
+
+    #[test]
+    fn gui_17_breakdown_table_column_sort_toggle() {
+        let rows = vec![
+            UsageBreakdownRow {
+                key: "beta".to_string(),
+                label: "Beta".to_string(),
+                session_count: 5,
+                input_tokens: 100,
+                cached_tokens: 50,
+                output_tokens: 20,
+                compaction_count: 2,
+            },
+            UsageBreakdownRow {
+                key: "alpha".to_string(),
+                label: "Alpha".to_string(),
+                session_count: 2,
+                input_tokens: 300,
+                cached_tokens: 10,
+                output_tokens: 40,
+                compaction_count: 0,
+            },
+        ];
+
+        let mut sort = BreakdownSortState::default();
+        // Default: InputTokens desc -> Alpha (300), Beta (100)
+        let sorted = sort_breakdown_rows(&rows, sort);
+        assert_eq!(sorted[0].key, "alpha");
+
+        // Toggle same column -> InputTokens asc -> Beta (100), Alpha (300)
+        toggle_breakdown_sort(&mut sort, BreakdownSortColumn::InputTokens);
+        assert!(sort.ascending);
+        let sorted_asc = sort_breakdown_rows(&rows, sort);
+        assert_eq!(sorted_asc[0].key, "beta");
+
+        // Switch to Label -> starts ascending (Alpha, Beta), then toggles to descending (Beta, Alpha)
+        toggle_breakdown_sort(&mut sort, BreakdownSortColumn::Label);
+        assert!(sort.ascending);
+        assert_eq!(sort_breakdown_rows(&rows, sort)[0].key, "alpha");
+        toggle_breakdown_sort(&mut sort, BreakdownSortColumn::Label);
+        assert!(!sort.ascending);
+        assert_eq!(sort_breakdown_rows(&rows, sort)[0].key, "beta");
+
+        // Switch to Sessions -> starts descending (Beta=5, Alpha=2)
+        toggle_breakdown_sort(&mut sort, BreakdownSortColumn::Sessions);
+        assert!(!sort.ascending);
+        assert_eq!(sort_breakdown_rows(&rows, sort)[0].key, "beta");
+    }
+
+    #[test]
+    fn gui_18_drilldown_filter_and_session_click_emits_select_conversation() {
+        let mut report = sample_usage_report(false);
+        report.sessions = vec![
+            UsageSessionRow {
+                conversation_id: "conv-aaa".to_string(),
+                title: "Refactor Parser".to_string(),
+                date_ymd: "2026-11-23".to_string(),
+                effective_mtime_ms: 2_000,
+                model_key: "claude-opus-4-6-thinking".to_string(),
+                model_label: "Claude Opus 4.6 (Thinking)".to_string(),
+                project_key: "path:e:/documents/code/agy-monitor".to_string(),
+                project_label: "agy-monitor".to_string(),
+                surface_label: "App".to_string(),
+                input_tokens: 500_000,
+                cached_tokens: 400_000,
+                output_tokens: 20_000,
+                compaction_count: 1,
+            },
+            UsageSessionRow {
+                conversation_id: "conv-bbb".to_string(),
+                title: "Other CLI Task".to_string(),
+                date_ymd: "2026-11-22".to_string(),
+                effective_mtime_ms: 1_000,
+                model_key: "gemini-2.5-pro".to_string(),
+                model_label: "Gemini 2.5 Pro".to_string(),
+                project_key: "path:e:/documents/code/other".to_string(),
+                project_label: "other".to_string(),
+                surface_label: "CLI".to_string(),
+                input_tokens: 100_000,
+                cached_tokens: 50_000,
+                output_tokens: 5_000,
+                compaction_count: 0,
+            },
+        ];
+
+        let filtered = filter_drilldown_sessions(
+            &report.sessions,
+            &DrilldownTarget::Model {
+                key: "claude-opus-4-6-thinking".to_string(),
+                label: "Claude Opus 4.6 (Thinking)".to_string(),
+            },
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].conversation_id, "conv-aaa");
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let viewport = egui::vec2(720.0, 1400.0);
+
+        let mut state = UsageViewState {
+            sub_tab: Phase2SubTab::UsageStats,
+            drilldown: Some(DrilldownTarget::Model {
+                key: "claude-opus-4-6-thinking".to_string(),
+                label: "Claude Opus 4.6 (Thinking)".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let mut frame_time = 0.0_f64;
+        let mut run_frame = |state: &mut UsageViewState, events: Vec<egui::Event>| {
+            frame_time += 0.05;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                time: Some(frame_time),
+                events,
+                ..Default::default()
+            };
+            let mut actions = UsageViewActions::default();
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    actions =
+                        render_usage_phase2(ui, state, Some(&report), false, None, false, &palette);
+                });
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            (texts, actions)
+        };
+
+        let (texts, _) = run_frame(&mut state, vec![]);
+        assert!(
+            texts.iter().any(|(t, _, _)| t == "Refactor Parser"),
+            "matching drilldown session must be rendered"
+        );
+        assert!(
+            !texts.iter().any(|(t, _, _)| t == "Other CLI Task"),
+            "non-matching session must not appear in drilldown"
+        );
+
+        let session_pos = texts
+            .iter()
+            .find(|(t, _, _)| t == "Refactor Parser")
+            .unwrap()
+            .1
+            .center();
+        let (_, actions) = run_frame(&mut state, click_events(session_pos));
+        assert_eq!(actions.select_conversation.as_deref(), Some("conv-aaa"));
+    }
+
+    #[test]
+    fn gui_19_heavy_tools_top15_and_opt_in_project_scan_button() {
+        let mut report = sample_usage_report(false);
+        report.heavy_tools = (1..=18)
+            .map(|i| AggregatedToolUsage {
+                tool_name: format!("tool_{i:02}"),
+                call_count: i,
+                session_count: 1,
+                total_tokens: (20 - i) as u64 * 1000,
+            })
+            .collect();
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let viewport = egui::vec2(720.0, 1800.0);
+
+        let mut state = UsageViewState {
+            sub_tab: Phase2SubTab::UsageStats,
+            ..Default::default()
+        };
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = render_usage_phase2(
+                    ui,
+                    &mut state,
+                    Some(&report),
+                    false,
+                    None,
+                    false,
+                    &palette,
+                );
+            });
+        });
+        let texts = collect_rendered_texts(&output.shapes);
+        output.textures_delta.clear();
+        assert!(texts.iter().any(|(t, _, _)| t == "tool_01"));
+        assert!(texts.iter().any(|(t, _, _)| t == "tool_15"));
+        assert!(!texts.iter().any(|(t, _, _)| t == "tool_16"));
+
+        // Opt-in project scan button on Customizations sub-tab.
+        let mut cust_state = UsageViewState {
+            sub_tab: Phase2SubTab::Customizations,
+            ..Default::default()
+        };
+        let root_path = PathBuf::from("e:/repo/sample");
+        let project_ctx = ProjectScanContext {
+            selected_project_root: Some(root_path.as_path()),
+            project_customizations: None,
+            project_customizations_root: None,
+            project_customizations_loading: false,
+        };
+
+        let mut frame_time = 0.0_f64;
+        let mut run_cust = |events: Vec<egui::Event>| {
+            frame_time += 0.05;
+            let ri = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                time: Some(frame_time),
+                events,
+                ..Default::default()
+            };
+            let mut actions = UsageViewActions::default();
+            let mut out = ctx.run_ui(ri, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    actions = render_usage_phase2_with_project(
+                        ui,
+                        &mut cust_state,
+                        None,
+                        false,
+                        None,
+                        false,
+                        project_ctx,
+                        &palette,
+                    );
+                });
+            });
+            let t = collect_rendered_texts(&out.shapes);
+            out.textures_delta.clear();
+            (t, actions)
+        };
+
+        let (cust_texts, _) = run_cust(vec![]);
+        let scan_pos = cust_texts
+            .iter()
+            .find(|(t, _, _)| t == "選択プロジェクトを走査")
+            .expect("opt-in project scan button must be rendered")
+            .1
+            .center();
+        let (_, actions) = run_cust(click_events(scan_pos));
+        assert_eq!(actions.refresh_project_customizations, Some(root_path));
     }
 }

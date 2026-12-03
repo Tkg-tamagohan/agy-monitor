@@ -25,6 +25,7 @@ pub const MIN_WARN_PERCENT: f64 = 5.0;
 pub const MAX_WARN_PERCENT: f64 = 99.0;
 pub const MIN_DANGER_PERCENT: f64 = 6.0;
 pub const MAX_DANGER_PERCENT: f64 = 100.0;
+pub const MAX_PINNED_SESSIONS: usize = 50;
 
 const MIN_WINDOW_POS_X: f32 = -4096.0;
 const MAX_WINDOW_POS_X: f32 = 8192.0;
@@ -116,7 +117,49 @@ impl AppConfig {
         self.sidebar_width = sanitize_sidebar_width(self.sidebar_width);
         self.poll_interval_secs = sanitize_poll_interval_secs(self.poll_interval_secs);
         self.alert_config.sanitize();
+        self.pinned_session_ids = sanitize_pinned_session_ids(&self.pinned_session_ids);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinToggleResult {
+    Pinned,
+    Unpinned,
+    LimitReached,
+}
+
+pub fn sanitize_pinned_session_ids(ids: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(ids.len().min(MAX_PINNED_SESSIONS));
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() >= MAX_PINNED_SESSIONS {
+            break;
+        }
+    }
+    out
+}
+
+pub fn toggle_pinned_session(ids: &mut Vec<String>, session_id: &str) -> PinToggleResult {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return PinToggleResult::Unpinned;
+    }
+    if let Some(pos) = ids.iter().position(|existing| existing == trimmed) {
+        ids.remove(pos);
+        return PinToggleResult::Unpinned;
+    }
+    if ids.len() >= MAX_PINNED_SESSIONS {
+        return PinToggleResult::LimitReached;
+    }
+    ids.push(trimmed.to_string());
+    PinToggleResult::Pinned
 }
 
 #[derive(Debug, Clone, Default)]
@@ -701,8 +744,45 @@ mod tests {
         assert_eq!(alert.danger_percent, MIN_DANGER_PERCENT);
     }
 
+    /// CFG-08: Pinned session IDs are deduplicated, trimmed, capped at MAX_PINNED_SESSIONS (50),
+    /// and toggle rejects additions once the cap is reached.
     #[test]
-    fn cfg_08_bare_relative_filename_resolves_to_curdir_and_empty_rejected() {
+    fn cfg_08_pinned_sessions_sanitized_and_capped_at_50() {
+        let mut raw: Vec<String> = (0..60).map(|i| format!("sess-{i:02}")).collect();
+        raw.insert(0, "   ".to_string());
+        raw.insert(2, "sess-00".to_string()); // duplicate
+        let mut cfg = AppConfig {
+            pinned_session_ids: raw,
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.pinned_session_ids.len(), MAX_PINNED_SESSIONS);
+        assert_eq!(cfg.pinned_session_ids.first().unwrap(), "sess-00");
+        assert_eq!(cfg.pinned_session_ids.last().unwrap(), "sess-49");
+
+        // At limit: adding a new ID is rejected.
+        assert_eq!(
+            toggle_pinned_session(&mut cfg.pinned_session_ids, "sess-new"),
+            PinToggleResult::LimitReached
+        );
+        assert_eq!(cfg.pinned_session_ids.len(), MAX_PINNED_SESSIONS);
+
+        // Removing an existing ID succeeds, and then a new ID can be added.
+        assert_eq!(
+            toggle_pinned_session(&mut cfg.pinned_session_ids, "sess-10"),
+            PinToggleResult::Unpinned
+        );
+        assert_eq!(cfg.pinned_session_ids.len(), MAX_PINNED_SESSIONS - 1);
+        assert_eq!(
+            toggle_pinned_session(&mut cfg.pinned_session_ids, "sess-new"),
+            PinToggleResult::Pinned
+        );
+        assert_eq!(cfg.pinned_session_ids.len(), MAX_PINNED_SESSIONS);
+        assert!(cfg.pinned_session_ids.contains(&"sess-new".to_string()));
+    }
+
+    #[test]
+    fn cfg_09_bare_relative_filename_resolves_to_curdir_and_empty_rejected() {
         assert_eq!(
             resolve_config_parent(Path::new("my_config.json")).unwrap(),
             Path::new(".")

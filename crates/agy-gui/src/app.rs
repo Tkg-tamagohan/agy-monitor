@@ -10,7 +10,7 @@ use agy_core::export::{
 };
 use agy_core::models::format_model_short_label;
 use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle, MonitorSnapshot};
-use agy_core::paths::GeminiPaths;
+use agy_core::paths::{GeminiPaths, Surface};
 use agy_core::sessions::{SessionSummary, short_id};
 use agy_core::usage::UsageReport;
 use chrono::{DateTime, Local, TimeZone, Utc};
@@ -18,18 +18,22 @@ use eframe::egui;
 use egui_plot::{Corner, HLine, Legend, Line, Plot, PlotPoints, Points, VLine};
 
 use crate::config::{
-    AlertConfig, AppConfig, ConfigLoadResult, MAX_DANGER_PERCENT, MAX_WARN_PERCENT,
-    MIN_DANGER_PERCENT, MIN_NORMAL_SIZE, MIN_WARN_PERCENT, sanitize_poll_interval_secs,
-    sanitize_sidebar_width, sanitize_window_pos, sanitize_window_size, save_config_to_path,
+    AlertConfig, AppConfig, ConfigLoadResult, MAX_DANGER_PERCENT, MAX_PINNED_SESSIONS,
+    MAX_WARN_PERCENT, MIN_DANGER_PERCENT, MIN_NORMAL_SIZE, MIN_WARN_PERCENT, PinToggleResult,
+    sanitize_poll_interval_secs, sanitize_sidebar_width, sanitize_window_pos, sanitize_window_size,
+    save_config_to_path, toggle_pinned_session,
 };
 use crate::fonts::install_japanese_fonts;
 use crate::theme::{Palette, ThemeMode, apply_theme};
-use crate::usage_view::{UsageExportAction, UsageViewState, render_usage_phase2};
+use crate::usage_view::{
+    ProjectScanContext, UsageExportAction, UsageViewState, render_usage_phase2_with_project,
+};
 
 pub(crate) const COMPACT_SIZE: egui::Vec2 = egui::vec2(380.0, 170.0);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const EXPORT_NOTICE_DURATION: Duration = Duration::from_secs(6);
 const ALERT_RECOVERY_HYSTERESIS_PCT: f64 = 5.0;
+const SIDEBAR_SEARCH_ID: &str = "sidebar_search_input";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CliRuntimeOverrides {
@@ -170,11 +174,84 @@ enum DetailTab {
     Subagents,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StepTypeFilter {
+    #[default]
+    All,
+    User,
+    Planner,
+    Tool,
+    CompactionOnly,
+}
+
+impl StepTypeFilter {
+    const ALL_OPTIONS: [StepTypeFilter; 5] = [
+        StepTypeFilter::All,
+        StepTypeFilter::User,
+        StepTypeFilter::Planner,
+        StepTypeFilter::Tool,
+        StepTypeFilter::CompactionOnly,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            StepTypeFilter::All => "全件",
+            StepTypeFilter::User => "User",
+            StepTypeFilter::Planner => "Planner",
+            StepTypeFilter::Tool => "Tool",
+            StepTypeFilter::CompactionOnly => "Compaction",
+        }
+    }
+
+    fn matches(self, step: &StepSummary) -> bool {
+        match self {
+            StepTypeFilter::All => true,
+            StepTypeFilter::User => step.step_type == "USER_INPUT",
+            StepTypeFilter::Planner => step.step_type == "PLANNER_RESPONSE",
+            StepTypeFilter::Tool => step.step_type == "GENERIC" || step.step_type.contains("TOOL"),
+            StepTypeFilter::CompactionOnly => step.compacted || step.step_type == "CHECKPOINT",
+        }
+    }
+}
+
+fn step_matches_query(step: &StepSummary, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    step.summary.to_lowercase().contains(q_lower)
+        || step.step_type.to_lowercase().contains(q_lower)
+        || step.step_index.to_string().contains(q_lower)
+        || step.source.to_lowercase().contains(q_lower)
+        || step.status.to_lowercase().contains(q_lower)
+}
+
+fn surface_index(surface: Surface) -> usize {
+    match surface {
+        Surface::App => 0,
+        Surface::Cli => 1,
+        Surface::Ide => 2,
+        Surface::Backup => 3,
+    }
+}
+
+fn surface_display_label(surface: Surface) -> &'static str {
+    match surface {
+        Surface::App => "App",
+        Surface::Cli => "CLI",
+        Surface::Ide => "IDE",
+        Surface::Backup => "Backup",
+    }
+}
+
 pub struct AgyMonitorApp {
     monitor: MonitorHandle,
     main_tab: MainTab,
     detail_tab: DetailTab,
     steps_newest_first: bool,
+    step_type_filter: StepTypeFilter,
+    step_search_query: String,
+    selected_step: Option<(String, u64)>,
+    step_preview_open: bool,
     theme_mode: ThemeMode,
     always_on_top: bool,
     compact_mode: bool,
@@ -196,7 +273,9 @@ pub struct AgyMonitorApp {
     config_status_message: Option<String>,
     config_dirty_since: Option<Instant>,
     project_filter: String,
+    surface_filter: [bool; 4],
     search_query: String,
+    focus_sidebar_search: bool,
     expanded_roots: HashSet<String>,
     copied_until: Option<Instant>,
     export_dir_override: Option<PathBuf>,
@@ -238,6 +317,10 @@ impl AgyMonitorApp {
             main_tab: MainTab::Realtime,
             detail_tab: DetailTab::Steps,
             steps_newest_first: app_cfg.steps_newest_first,
+            step_type_filter: StepTypeFilter::All,
+            step_search_query: String::new(),
+            selected_step: None,
+            step_preview_open: true,
             theme_mode,
             always_on_top: runtime_always_on_top,
             compact_mode: runtime_compact_mode,
@@ -262,7 +345,9 @@ impl AgyMonitorApp {
             config_status_message: loaded.status_message,
             config_dirty_since: None,
             project_filter: String::new(),
+            surface_filter: [true; 4],
             search_query: String::new(),
+            focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
             export_dir_override: None,
@@ -575,9 +660,294 @@ impl eframe::App for AgyMonitorApp {
     }
 }
 
+enum SidebarPinnedEntry<'a> {
+    Root(
+        &'a agy_core::sessions::SessionTreeNode,
+        Vec<&'a SessionSummary>,
+    ),
+    Standalone(&'a SessionSummary),
+}
+
+struct SidebarEntries<'a> {
+    pinned: Vec<SidebarPinnedEntry<'a>>,
+    normal: Vec<(
+        &'a agy_core::sessions::SessionTreeNode,
+        Vec<&'a SessionSummary>,
+    )>,
+}
+
 impl AgyMonitorApp {
+    fn surface_enabled(&self, surface: Surface) -> bool {
+        self.surface_filter[surface_index(surface)]
+    }
+
+    fn effective_project_filter<'a>(&'a self, snap: &MonitorSnapshot) -> &'a str {
+        if self.project_filter.is_empty()
+            || !snap
+                .index
+                .projects
+                .iter()
+                .any(|p| p.key == self.project_filter)
+        {
+            ""
+        } else {
+            &self.project_filter
+        }
+    }
+
+    fn session_passes_filters(
+        &self,
+        summary: &SessionSummary,
+        proj_filter: &str,
+        q_lower: &str,
+    ) -> bool {
+        if !self.surface_enabled(summary.surface) {
+            return false;
+        }
+        if !proj_filter.is_empty() && summary.project_key != proj_filter {
+            return false;
+        }
+        q_lower.is_empty() || session_matches_query(summary, q_lower)
+    }
+
+    fn toggle_pin(&mut self, session_id: &str) -> PinToggleResult {
+        let res = toggle_pinned_session(&mut self.pinned_session_ids, session_id);
+        if matches!(res, PinToggleResult::Pinned | PinToggleResult::Unpinned) {
+            self.mark_config_dirty();
+        }
+        res
+    }
+
+    fn collect_sidebar_entries<'a>(&self, snap: &'a MonitorSnapshot) -> SidebarEntries<'a> {
+        let proj_filter = self.effective_project_filter(snap);
+        let q = self.search_query.trim().to_lowercase();
+
+        let root_id_set: HashSet<&str> = snap
+            .index
+            .roots
+            .iter()
+            .map(|n| n.summary.conversation_id.as_str())
+            .collect();
+
+        // Pre-compute visible standalone pinned sessions (e.g., pinned subagents) so they are
+        // excluded from parent nodes' matching_children and never duplicated.
+        let mut pinned_standalone_ids: HashSet<&str> = HashSet::new();
+        for pin_id in &self.pinned_session_ids {
+            if root_id_set.contains(pin_id.as_str()) {
+                continue;
+            }
+            if let Some(summary) = snap.index.by_id.get(pin_id)
+                && self.session_passes_filters(summary, proj_filter, &q)
+            {
+                pinned_standalone_ids.insert(summary.conversation_id.as_str());
+            }
+        }
+
+        let mut pinned = Vec::new();
+        let mut pinned_root_ids: HashSet<&str> = HashSet::new();
+
+        // 1. Pinned group (in saved pin order; missing IDs ignored)
+        for pin_id in &self.pinned_session_ids {
+            if let Some(node) = snap
+                .index
+                .roots
+                .iter()
+                .find(|n| n.summary.conversation_id == *pin_id)
+            {
+                let root = &node.summary;
+                if !proj_filter.is_empty() && root.project_key != proj_filter {
+                    continue;
+                }
+                let root_matches = self.surface_enabled(root.surface)
+                    && (q.is_empty() || session_matches_query(root, &q));
+                let matching_children: Vec<&SessionSummary> = node
+                    .children
+                    .iter()
+                    .filter(|c| {
+                        !pinned_standalone_ids.contains(c.conversation_id.as_str())
+                            && self.surface_enabled(c.surface)
+                            && (q.is_empty() || session_matches_query(c, &q))
+                    })
+                    .collect();
+                if !root_matches && matching_children.is_empty() {
+                    continue;
+                }
+                pinned_root_ids.insert(root.conversation_id.as_str());
+                pinned.push(SidebarPinnedEntry::Root(node, matching_children));
+            } else if let Some(summary) = snap.index.by_id.get(pin_id)
+                && pinned_standalone_ids.contains(summary.conversation_id.as_str())
+            {
+                pinned.push(SidebarPinnedEntry::Standalone(summary));
+            }
+        }
+
+        // 2. Normal root sessions (excluding roots already shown in Pinned group)
+        let mut normal = Vec::new();
+        for node in &snap.index.roots {
+            let root = &node.summary;
+            if pinned_root_ids.contains(root.conversation_id.as_str()) {
+                continue;
+            }
+            if !proj_filter.is_empty() && root.project_key != proj_filter {
+                continue;
+            }
+            let root_matches = self.surface_enabled(root.surface)
+                && (q.is_empty() || session_matches_query(root, &q));
+            let matching_children: Vec<&SessionSummary> = node
+                .children
+                .iter()
+                .filter(|c| {
+                    !pinned_standalone_ids.contains(c.conversation_id.as_str())
+                        && self.surface_enabled(c.surface)
+                        && (q.is_empty() || session_matches_query(c, &q))
+                })
+                .collect();
+            if !root_matches && matching_children.is_empty() {
+                continue;
+            }
+            normal.push((node, matching_children));
+        }
+
+        SidebarEntries { pinned, normal }
+    }
+
+    fn visible_sidebar_session_ids(&self, snap: &MonitorSnapshot) -> Vec<String> {
+        let q = self.search_query.trim();
+        let entries = self.collect_sidebar_entries(snap);
+        let mut out = Vec::new();
+
+        for entry in entries.pinned {
+            match entry {
+                SidebarPinnedEntry::Root(node, matching_children) => {
+                    let root = &node.summary;
+                    out.push(root.conversation_id.clone());
+                    let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
+                        true
+                    } else {
+                        self.expanded_roots.contains(&root.conversation_id)
+                    };
+                    if is_expanded {
+                        for child in matching_children {
+                            out.push(child.conversation_id.clone());
+                        }
+                    }
+                }
+                SidebarPinnedEntry::Standalone(summary) => {
+                    out.push(summary.conversation_id.clone());
+                }
+            }
+        }
+
+        for (node, matching_children) in entries.normal {
+            let root = &node.summary;
+            out.push(root.conversation_id.clone());
+            let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
+                true
+            } else {
+                self.expanded_roots.contains(&root.conversation_id)
+            };
+            if is_expanded {
+                for child in matching_children {
+                    out.push(child.conversation_id.clone());
+                }
+            }
+        }
+
+        out
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, snap: &MonitorSnapshot) {
+        let wants_kb = ctx.egui_wants_keyboard_input();
+
+        let (focus_search, refresh_now, toggle_compact, toggle_pause, step_dir) =
+            ctx.input_mut(|i| {
+                let focus_search = self.main_tab == MainTab::Realtime
+                    && !self.compact_mode
+                    && i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::F,
+                    ));
+                let refresh_f5 = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::NONE,
+                    egui::Key::F5,
+                ));
+                let refresh_ctrl_r = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::R,
+                ));
+                let toggle_compact = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::M,
+                ));
+
+                let mut toggle_pause = false;
+                let mut step_dir: i32 = 0;
+                if !wants_kb {
+                    toggle_pause = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::NONE,
+                        egui::Key::Space,
+                    ));
+                    if self.main_tab == MainTab::Realtime && !self.compact_mode {
+                        if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::NONE,
+                            egui::Key::ArrowDown,
+                        )) {
+                            step_dir = 1;
+                        } else if i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::NONE,
+                            egui::Key::ArrowUp,
+                        )) {
+                            step_dir = -1;
+                        }
+                    }
+                }
+                (
+                    focus_search,
+                    refresh_f5 || refresh_ctrl_r,
+                    toggle_compact,
+                    toggle_pause,
+                    step_dir,
+                )
+            });
+
+        if focus_search {
+            self.focus_sidebar_search = true;
+        }
+        if refresh_now {
+            self.monitor.send(MonitorCommand::RefreshNow);
+        }
+        if toggle_compact {
+            self.toggle_compact_mode(ctx);
+        }
+        if toggle_pause {
+            self.monitor.send(MonitorCommand::SetPaused(!snap.paused));
+        }
+        if step_dir != 0 {
+            let visible = self.visible_sidebar_session_ids(snap);
+            if !visible.is_empty() {
+                let target_idx = match snap
+                    .selected_id
+                    .as_deref()
+                    .and_then(|sel| visible.iter().position(|id| id == sel))
+                {
+                    Some(idx) if step_dir > 0 => (idx + 1).min(visible.len() - 1),
+                    Some(idx) => idx.saturating_sub(1),
+                    None if step_dir > 0 => 0,
+                    None => visible.len() - 1,
+                };
+                let target_id = visible[target_idx].clone();
+                if snap.selected_id.as_deref() != Some(target_id.as_str()) {
+                    self.monitor.send(MonitorCommand::SetFollowLatest(false));
+                    self.monitor
+                        .send(MonitorCommand::SelectConversation(Some(target_id)));
+                }
+            }
+        }
+    }
+
     fn render_ui(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot) {
         let ctx = ui.ctx().clone();
+        self.handle_keyboard_shortcuts(&ctx, snap);
         let palette = Palette::for_mode(self.theme_mode);
         let alert_eval = self.evaluate_current_alert(&ctx, snap);
 
@@ -598,13 +968,20 @@ impl AgyMonitorApp {
                     self.monitor.send(MonitorCommand::RefreshCustomizations);
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let actions = render_usage_phase2(
+                    let project_ctx = ProjectScanContext {
+                        selected_project_root: snap.selected_project_root.as_deref(),
+                        project_customizations: snap.project_customizations.as_ref(),
+                        project_customizations_root: snap.project_customizations_root.as_deref(),
+                        project_customizations_loading: snap.project_customizations_loading,
+                    };
+                    let actions = render_usage_phase2_with_project(
                         ui,
                         &mut self.usage_view_state,
                         snap.usage_report.as_ref(),
                         snap.usage_loading,
                         snap.customizations.as_ref(),
                         snap.customizations_loading,
+                        project_ctx,
                         &palette,
                     );
                     if let Some(period) = actions.refresh_usage {
@@ -617,6 +994,15 @@ impl AgyMonitorApp {
                         && let Some(report) = snap.usage_report.as_ref()
                     {
                         self.handle_usage_export(&ctx, export_action, report);
+                    }
+                    if let Some(root) = actions.refresh_project_customizations {
+                        self.monitor
+                            .send(MonitorCommand::RefreshProjectCustomizations(root));
+                    }
+                    if let Some(conv_id) = actions.select_conversation {
+                        self.main_tab = MainTab::Realtime;
+                        self.monitor
+                            .send(MonitorCommand::SelectConversation(Some(conv_id)));
                     }
                 });
             }
@@ -881,6 +1267,218 @@ impl AgyMonitorApp {
         });
     }
 
+    fn render_pin_button(&mut self, ui: &mut egui::Ui, session_id: &str, palette: &Palette) {
+        let is_pinned = self.pinned_session_ids.iter().any(|id| id == session_id);
+        let at_limit = !is_pinned && self.pinned_session_ids.len() >= MAX_PINNED_SESSIONS;
+        let label = if is_pinned {
+            egui::RichText::new("★").color(palette.warn)
+        } else {
+            egui::RichText::new("☆").color(palette.text_muted)
+        };
+        let mut resp = ui.add_enabled(!at_limit, egui::Button::new(label).small().frame(false));
+        if at_limit {
+            resp = resp.on_disabled_hover_text(format!(
+                "ピン留め上限（{MAX_PINNED_SESSIONS}件）に達しています"
+            ));
+        } else {
+            resp = resp.on_hover_text(if is_pinned {
+                "ピン留め解除"
+            } else {
+                "ピン留め"
+            });
+        }
+        if resp.clicked() {
+            let _ = self.toggle_pin(session_id);
+        }
+    }
+
+    fn render_sidebar_root_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &MonitorSnapshot,
+        node: &agy_core::sessions::SessionTreeNode,
+        q: &str,
+        matching_children: &[&SessionSummary],
+        palette: &Palette,
+    ) {
+        let root = &node.summary;
+        let has_children = !matching_children.is_empty();
+        let is_expanded = if !q.is_empty() && has_children {
+            true
+        } else {
+            self.expanded_roots.contains(&root.conversation_id)
+        };
+        let is_selected = snap.selected_id.as_deref() == Some(&root.conversation_id);
+
+        ui.horizontal(|ui| {
+            if has_children {
+                let arrow = if is_expanded { "▼" } else { "▶" };
+                if ui.small_button(arrow).clicked() {
+                    if is_expanded {
+                        self.expanded_roots.remove(&root.conversation_id);
+                    } else {
+                        self.expanded_roots.insert(root.conversation_id.clone());
+                    }
+                }
+            } else {
+                ui.add_space(18.0);
+            }
+
+            self.render_pin_button(ui, &root.conversation_id, palette);
+
+            let time_str = format_mtime_short(root.effective_mtime_ms);
+            let sub_tag = if has_children {
+                format!(" [{}]", matching_children.len())
+            } else {
+                String::new()
+            };
+            let short_model = format_model_short_label(&root.model_label);
+            let proj_or_surface = if root.project_label.is_empty() {
+                root.surface.label()
+            } else {
+                &root.project_label
+            };
+
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &truncate_ui(
+                    &root.display_title,
+                    if short_model.is_empty() { 30 } else { 22 },
+                ),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(13.0),
+                    color: palette.text_primary,
+                    ..Default::default()
+                },
+            );
+            if !short_model.is_empty() {
+                job.append(
+                    &format!("  {short_model}"),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.5),
+                        color: palette.accent,
+                        ..Default::default()
+                    },
+                );
+            }
+            if !sub_tag.is_empty() {
+                job.append(
+                    &sub_tag,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.5),
+                        color: palette.text_muted,
+                        ..Default::default()
+                    },
+                );
+            }
+            job.append(
+                &format!("\n{proj_or_surface} · {time_str}"),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.5),
+                    color: palette.text_muted,
+                    ..Default::default()
+                },
+            );
+
+            let mut resp = ui.selectable_label(is_selected, job);
+            if !root.model_label.is_empty() {
+                resp = resp.on_hover_text(format!(
+                    "{}\nモデル: {}",
+                    root.display_title, root.model_label
+                ));
+            } else {
+                resp = resp.on_hover_text(&root.display_title);
+            }
+            if resp.clicked() {
+                self.monitor.send(MonitorCommand::SetFollowLatest(false));
+                self.monitor.send(MonitorCommand::SelectConversation(Some(
+                    root.conversation_id.clone(),
+                )));
+            }
+        });
+
+        if is_expanded {
+            for child in matching_children {
+                self.render_sidebar_child_row(ui, snap, child, palette, 26.0);
+            }
+        }
+    }
+
+    fn render_sidebar_child_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &MonitorSnapshot,
+        child: &SessionSummary,
+        palette: &Palette,
+        indent: f32,
+    ) {
+        let child_selected = snap.selected_id.as_deref() == Some(&child.conversation_id);
+        ui.horizontal(|ui| {
+            if indent > 0.0 {
+                ui.add_space(indent);
+            }
+            self.render_pin_button(ui, &child.conversation_id, palette);
+
+            let short_model = format_model_short_label(&child.model_label);
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &format!(
+                    "↳ {}",
+                    truncate_ui(
+                        &child.display_title,
+                        if short_model.is_empty() { 24 } else { 18 }
+                    )
+                ),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.5),
+                    color: palette.text_primary,
+                    ..Default::default()
+                },
+            );
+            if !short_model.is_empty() {
+                job.append(
+                    &format!("  {short_model}"),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.0),
+                        color: palette.accent,
+                        ..Default::default()
+                    },
+                );
+            }
+            job.append(
+                &format!(" ({})", format_mtime_short(child.effective_mtime_ms)),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.0),
+                    color: palette.text_muted,
+                    ..Default::default()
+                },
+            );
+
+            let mut resp = ui.selectable_label(child_selected, job);
+            if !child.model_label.is_empty() {
+                resp = resp.on_hover_text(format!(
+                    "{}\nモデル: {}",
+                    child.display_title, child.model_label
+                ));
+            } else {
+                resp = resp.on_hover_text(&child.display_title);
+            }
+            if resp.clicked() {
+                self.monitor.send(MonitorCommand::SetFollowLatest(false));
+                self.monitor.send(MonitorCommand::SelectConversation(Some(
+                    child.conversation_id.clone(),
+                )));
+            }
+        });
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui, snap: &MonitorSnapshot, palette: &Palette) {
         let resp = egui::Panel::left("session_sidebar")
             .resizable(true)
@@ -930,6 +1528,23 @@ impl AgyMonitorApp {
 
                 ui.add_space(4.0);
 
+                // Surface filter toggles
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for surface in Surface::ALL {
+                        let idx = surface_index(surface);
+                        let active = self.surface_filter[idx];
+                        if ui
+                            .selectable_label(active, surface_display_label(surface))
+                            .clicked()
+                        {
+                            self.surface_filter[idx] = !active;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
                 // Search input
                 ui.horizontal(|ui| {
                     let query_empty = self.search_query.is_empty();
@@ -939,9 +1554,14 @@ impl AgyMonitorApp {
                         (ui.available_width() - 26.0).max(80.0)
                     };
                     let edit = egui::TextEdit::singleline(&mut self.search_query)
+                        .id_salt(SIDEBAR_SEARCH_ID)
                         .hint_text("タイトル・ID検索...")
                         .desired_width(desired_w);
-                    ui.add(edit);
+                    let resp = ui.add(edit);
+                    if self.focus_sidebar_search {
+                        resp.request_focus();
+                        self.focus_sidebar_search = false;
+                    }
                     if !query_empty && ui.button("×").clicked() {
                         self.search_query.clear();
                     }
@@ -950,201 +1570,50 @@ impl AgyMonitorApp {
                 ui.separator();
 
                 let q = self.search_query.trim().to_lowercase();
+                let entries = self.collect_sidebar_entries(snap);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut any_shown = false;
-                        for node in &snap.index.roots {
-                            let root = &node.summary;
-                            if !self.project_filter.is_empty()
-                                && root.project_key != self.project_filter
-                            {
-                                continue;
-                            }
+                        let any_shown = !entries.pinned.is_empty() || !entries.normal.is_empty();
 
-                            let root_matches = q.is_empty() || session_matches_query(root, &q);
-                            let matching_children: Vec<&SessionSummary> = node
-                                .children
-                                .iter()
-                                .filter(|c| q.is_empty() || session_matches_query(c, &q))
-                                .collect();
-
-                            if !root_matches && matching_children.is_empty() {
-                                continue;
-                            }
-                            any_shown = true;
-
-                            let has_children = !node.children.is_empty();
-                            let is_expanded = if !q.is_empty() && !matching_children.is_empty() {
-                                true
-                            } else {
-                                self.expanded_roots.contains(&root.conversation_id)
-                            };
-                            let is_selected =
-                                snap.selected_id.as_deref() == Some(&root.conversation_id);
-
-                            ui.horizontal(|ui| {
-                                if has_children {
-                                    let arrow = if is_expanded { "▼" } else { "▶" };
-                                    if ui.small_button(arrow).clicked() {
-                                        if is_expanded {
-                                            self.expanded_roots.remove(&root.conversation_id);
-                                        } else {
-                                            self.expanded_roots
-                                                .insert(root.conversation_id.clone());
-                                        }
+                        if !entries.pinned.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("ピン留め ({})", entries.pinned.len()))
+                                    .small()
+                                    .strong()
+                                    .color(palette.warn),
+                            );
+                            for entry in entries.pinned {
+                                match entry {
+                                    SidebarPinnedEntry::Root(node, matching_children) => {
+                                        self.render_sidebar_root_node(
+                                            ui,
+                                            snap,
+                                            node,
+                                            &q,
+                                            &matching_children,
+                                            palette,
+                                        );
                                     }
-                                } else {
-                                    ui.add_space(18.0);
-                                }
-
-                                let time_str = format_mtime_short(root.effective_mtime_ms);
-                                let sub_tag = if has_children {
-                                    format!(" [{}]", node.children.len())
-                                } else {
-                                    String::new()
-                                };
-                                let short_model = format_model_short_label(&root.model_label);
-                                let proj_or_surface = if root.project_label.is_empty() {
-                                    root.surface.label()
-                                } else {
-                                    &root.project_label
-                                };
-
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(
-                                    &truncate_ui(
-                                        &root.display_title,
-                                        if short_model.is_empty() { 34 } else { 26 },
-                                    ),
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: egui::FontId::proportional(13.0),
-                                        color: palette.text_primary,
-                                        ..Default::default()
-                                    },
-                                );
-                                if !short_model.is_empty() {
-                                    job.append(
-                                        &format!("  {short_model}"),
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: egui::FontId::proportional(11.5),
-                                            color: palette.accent,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                if !sub_tag.is_empty() {
-                                    job.append(
-                                        &sub_tag,
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: egui::FontId::proportional(11.5),
-                                            color: palette.text_muted,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                job.append(
-                                    &format!("\n{proj_or_surface} · {time_str}"),
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: egui::FontId::proportional(11.5),
-                                        color: palette.text_muted,
-                                        ..Default::default()
-                                    },
-                                );
-
-                                let mut resp = ui.selectable_label(is_selected, job);
-                                if !root.model_label.is_empty() {
-                                    resp = resp.on_hover_text(format!(
-                                        "{}\nモデル: {}",
-                                        root.display_title, root.model_label
-                                    ));
-                                } else {
-                                    resp = resp.on_hover_text(&root.display_title);
-                                }
-                                if resp.clicked() {
-                                    self.monitor.send(MonitorCommand::SetFollowLatest(false));
-                                    self.monitor.send(MonitorCommand::SelectConversation(Some(
-                                        root.conversation_id.clone(),
-                                    )));
-                                }
-                            });
-
-                            if is_expanded {
-                                let children_to_show: Vec<&SessionSummary> = if q.is_empty() {
-                                    node.children.iter().collect()
-                                } else {
-                                    matching_children
-                                };
-                                for child in children_to_show {
-                                    let child_selected =
-                                        snap.selected_id.as_deref() == Some(&child.conversation_id);
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(26.0);
-                                        let short_model =
-                                            format_model_short_label(&child.model_label);
-                                        let mut job = egui::text::LayoutJob::default();
-                                        job.append(
-                                            &format!(
-                                                "↳ {}",
-                                                truncate_ui(
-                                                    &child.display_title,
-                                                    if short_model.is_empty() { 26 } else { 20 }
-                                                )
-                                            ),
-                                            0.0,
-                                            egui::TextFormat {
-                                                font_id: egui::FontId::proportional(12.5),
-                                                color: palette.text_primary,
-                                                ..Default::default()
-                                            },
+                                    SidebarPinnedEntry::Standalone(summary) => {
+                                        self.render_sidebar_child_row(
+                                            ui, snap, summary, palette, 4.0,
                                         );
-                                        if !short_model.is_empty() {
-                                            job.append(
-                                                &format!("  {short_model}"),
-                                                0.0,
-                                                egui::TextFormat {
-                                                    font_id: egui::FontId::proportional(11.0),
-                                                    color: palette.accent,
-                                                    ..Default::default()
-                                                },
-                                            );
-                                        }
-                                        job.append(
-                                            &format!(
-                                                " ({})",
-                                                format_mtime_short(child.effective_mtime_ms)
-                                            ),
-                                            0.0,
-                                            egui::TextFormat {
-                                                font_id: egui::FontId::proportional(11.0),
-                                                color: palette.text_muted,
-                                                ..Default::default()
-                                            },
-                                        );
-
-                                        let mut resp = ui.selectable_label(child_selected, job);
-                                        if !child.model_label.is_empty() {
-                                            resp = resp.on_hover_text(format!(
-                                                "{}\nモデル: {}",
-                                                child.display_title, child.model_label
-                                            ));
-                                        } else {
-                                            resp = resp.on_hover_text(&child.display_title);
-                                        }
-                                        if resp.clicked() {
-                                            self.monitor
-                                                .send(MonitorCommand::SetFollowLatest(false));
-                                            self.monitor.send(MonitorCommand::SelectConversation(
-                                                Some(child.conversation_id.clone()),
-                                            ));
-                                        }
-                                    });
+                                    }
                                 }
                             }
+                            ui.separator();
+                        }
+
+                        for (node, matching_children) in entries.normal {
+                            self.render_sidebar_root_node(
+                                ui,
+                                snap,
+                                node,
+                                &q,
+                                &matching_children,
+                                palette,
+                            );
                         }
 
                         if !any_shown {
@@ -1209,11 +1678,20 @@ impl AgyMonitorApp {
             };
 
             // Keep the monitor section fixed at the top while scrolling STEP details below.
-            // On narrow panes or short windows, bound the upper monitor height so the bottom detail tabs stay visible.
+            // On narrow panes or short windows, bound the upper monitor height so the bottom detail tabs
+            // (including step filters and optional step preview) stay visible.
+            let has_open_step_preview = self.detail_tab == DetailTab::Steps
+                && self.step_preview_open
+                && self
+                    .selected_step
+                    .as_ref()
+                    .is_some_and(|(cid, _)| cid == &analysis.conversation_id);
             let reserved_detail_h = if avail_h < 320.0 {
-                avail_h * 0.45
+                avail_h * 0.48
+            } else if has_open_step_preview {
+                (avail_h * 0.49).clamp(280.0, 360.0)
             } else {
-                (avail_h * 0.30).clamp(150.0, 220.0)
+                (avail_h * 0.38).clamp(210.0, 280.0)
             };
             let max_monitor_h = (avail_h - reserved_detail_h).max(160.0);
             if !side_by_side || avail_h < 680.0 {
@@ -1838,7 +2316,9 @@ impl AgyMonitorApp {
                     self.mark_config_dirty();
                 }
                 let total_steps = analysis.step_summaries.len();
-                if total_steps > 200 {
+                let filter_active = self.step_type_filter != StepTypeFilter::All
+                    || !self.step_search_query.trim().is_empty();
+                if total_steps > 200 && !filter_active {
                     let cap_note = if self.steps_newest_first {
                         format!("表示: 最新 200 / {total_steps} 件")
                     } else {
@@ -1862,10 +2342,118 @@ impl AgyMonitorApp {
                     );
                 } else {
                     let cache_drops = detect_cache_hit_drops(&analysis.step_summaries);
-                    egui::ScrollArea::both()
-                        .id_salt("steps_table_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+
+                    // Step type filter & keyword search bar
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for opt in StepTypeFilter::ALL_OPTIONS {
+                            ui.selectable_value(&mut self.step_type_filter, opt, opt.label());
+                        }
+                        ui.separator();
+                        let search_w = ui.available_width().clamp(90.0, 160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.step_search_query)
+                                .id_salt("step_search_input")
+                                .hint_text("ステップ検索...")
+                                .desired_width(search_w),
+                        );
+                        if !self.step_search_query.is_empty() && ui.small_button("×").clicked() {
+                            self.step_search_query.clear();
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let q_lower = self.step_search_query.trim().to_lowercase();
+                    let filtered_rows: Vec<(usize, &StepSummary)> = if self.steps_newest_first {
+                        analysis
+                            .step_summaries
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter(|(_, st)| {
+                                self.step_type_filter.matches(st)
+                                    && step_matches_query(st, &q_lower)
+                            })
+                            .collect()
+                    } else {
+                        analysis
+                            .step_summaries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, st)| {
+                                self.step_type_filter.matches(st)
+                                    && step_matches_query(st, &q_lower)
+                            })
+                            .collect()
+                    };
+
+                    let filtered_active =
+                        self.step_type_filter != StepTypeFilter::All || !q_lower.is_empty();
+                    if filtered_active {
+                        let filter_note = if filtered_rows.len() > 200 {
+                            let cap_kind = if self.steps_newest_first {
+                                "最新 200 件表示"
+                            } else {
+                                "先頭 200 件表示"
+                            };
+                            format!(
+                                "絞り込み結果: {} / {} 件（{cap_kind}）",
+                                filtered_rows.len(),
+                                analysis.step_summaries.len()
+                            )
+                        } else {
+                            format!(
+                                "絞り込み結果: {} / {} 件",
+                                filtered_rows.len(),
+                                analysis.step_summaries.len()
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(filter_note)
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                    }
+
+                    // Resolve currently selected step (if belonging to this conversation)
+                    let selected_entry: Option<(usize, &StepSummary)> = self
+                        .selected_step
+                        .as_ref()
+                        .filter(|(cid, _)| cid == &analysis.conversation_id)
+                        .and_then(|(_, sidx)| {
+                            analysis
+                                .step_summaries
+                                .iter()
+                                .enumerate()
+                                .find(|(_, st)| st.step_index == *sidx)
+                        });
+
+                    if filtered_rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new("条件に一致するステップがありません")
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        let avail_h = ui.available_height();
+                        let preview_reserve = if selected_entry.is_some() {
+                            if self.step_preview_open {
+                                (avail_h * 0.46).clamp(108.0, 160.0)
+                            } else {
+                                28.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        let table_max_h = (avail_h - preview_reserve).max(84.0);
+
+                        let mut clicked_step_idx: Option<u64> = None;
+                        let mut scroll = egui::ScrollArea::both()
+                            .id_salt("steps_table_scroll")
+                            .auto_shrink([false, false]);
+                        if selected_entry.is_some() {
+                            scroll = scroll.max_height(table_max_h);
+                        }
+                        scroll.show(ui, |ui| {
                             egui::Grid::new("steps_table")
                                 .striped(true)
                                 .num_columns(10)
@@ -1883,30 +2471,22 @@ impl AgyMonitorApp {
                                     ui.strong("概要");
                                     ui.end_row();
 
-                                    let rows: Box<dyn Iterator<Item = (usize, &StepSummary)>> =
-                                        if self.steps_newest_first {
-                                            Box::new(
-                                                analysis
-                                                    .step_summaries
-                                                    .iter()
-                                                    .enumerate()
-                                                    .rev()
-                                                    .take(200),
-                                            )
-                                        } else {
-                                            Box::new(
-                                                analysis
-                                                    .step_summaries
-                                                    .iter()
-                                                    .enumerate()
-                                                    .take(200),
-                                            )
-                                        };
-
-                                    for (orig_idx, st) in rows {
+                                    for (orig_idx, st) in filtered_rows.into_iter().take(200) {
                                         let is_drop =
                                             cache_drops.get(orig_idx).copied().unwrap_or(false);
-                                        ui.monospace(st.step_index.to_string());
+                                        let is_selected = selected_entry
+                                            .is_some_and(|(_, sel)| sel.step_index == st.step_index);
+
+                                        if ui
+                                            .selectable_label(
+                                                is_selected,
+                                                egui::RichText::new(st.step_index.to_string())
+                                                    .monospace(),
+                                            )
+                                            .clicked()
+                                        {
+                                            clicked_step_idx = Some(st.step_index);
+                                        }
                                         ui.label(&st.step_type);
                                         ui.monospace(format_step_time(st.created_at.as_deref()));
                                         ui.monospace(format_tokens(st.prompt_tokens));
@@ -1942,14 +2522,151 @@ impl AgyMonitorApp {
                                                 egui::RichText::new("-").color(palette.text_muted),
                                             );
                                         }
-                                        ui.label(
-                                            egui::RichText::new(truncate_ui(&st.summary, 120))
-                                                .color(palette.text_muted),
-                                        );
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(truncate_ui(
+                                                        &st.summary,
+                                                        120,
+                                                    ))
+                                                    .color(if is_selected {
+                                                        palette.text_primary
+                                                    } else {
+                                                        palette.text_muted
+                                                    }),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .clicked()
+                                        {
+                                            clicked_step_idx = Some(st.step_index);
+                                        }
                                         ui.end_row();
                                     }
                                 });
                         });
+
+                        if let Some(sidx) = clicked_step_idx {
+                            let key = (analysis.conversation_id.clone(), sidx);
+                            if self.selected_step.as_ref() == Some(&key) {
+                                self.selected_step = None;
+                            } else {
+                                self.selected_step = Some(key);
+                                self.step_preview_open = true;
+                            }
+                        }
+                    }
+
+                    // Collapsible step detail preview
+                    if let Some((orig_idx, st)) = self
+                        .selected_step
+                        .as_ref()
+                        .filter(|(cid, _)| cid == &analysis.conversation_id)
+                        .and_then(|(_, sidx)| {
+                            analysis
+                                .step_summaries
+                                .iter()
+                                .enumerate()
+                                .find(|(_, st)| st.step_index == *sidx)
+                        })
+                    {
+                        let is_drop = cache_drops.get(orig_idx).copied().unwrap_or(false);
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(palette.bg_card)
+                            .stroke(egui::Stroke::new(1.0, palette.border))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let arrow = if self.step_preview_open { "▼" } else { "▶" };
+                                    if ui
+                                        .small_button(format!(
+                                            "{arrow} Step #{} 詳細プレビュー ({})",
+                                            st.step_index, st.step_type
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.step_preview_open = !self.step_preview_open;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").on_hover_text("選択解除").clicked()
+                                            {
+                                                self.selected_step = None;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                if self.step_preview_open {
+                                    let preview_body_max_h =
+                                        ui.available_height().clamp(64.0, 120.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("step_preview_scroll")
+                                        .auto_shrink([false, true])
+                                        .max_height(preview_body_max_h)
+                                        .show(ui, |ui| {
+                                            let full_text = if st.summary.is_empty() {
+                                                "（概要なし）"
+                                            } else {
+                                                st.summary.as_str()
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(full_text)
+                                                    .color(palette.text_primary),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                let time_disp =
+                                                    format_step_time(st.created_at.as_deref());
+                                                let mut time_resp = ui.label(
+                                                    egui::RichText::new(format!("時刻: {time_disp}"))
+                                                        .small()
+                                                        .color(palette.text_muted),
+                                                );
+                                                if let Some(raw) = st.created_at.as_deref() {
+                                                    time_resp = time_resp.on_hover_text(raw);
+                                                }
+                                                let _ = time_resp;
+                                                ui.separator();
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Prompt: {} / Cached: {} / Uncached: {} / Output: {}",
+                                                        format_tokens(st.prompt_tokens),
+                                                        format_tokens(st.cached_tokens),
+                                                        format_tokens(st.uncached_tokens),
+                                                        format_tokens(st.output_tokens),
+                                                    ))
+                                                    .small()
+                                                    .monospace(),
+                                                );
+                                                ui.separator();
+                                                let hit_str = if st.prompt_tokens > 0 {
+                                                    format!("Hit%: {:.1}%", st.cache_hit_percent())
+                                                } else {
+                                                    "Hit%: -".to_string()
+                                                };
+                                                let mut hit_rt =
+                                                    egui::RichText::new(hit_str).small().monospace();
+                                                if is_drop {
+                                                    hit_rt = hit_rt.strong().color(palette.warn);
+                                                }
+                                                ui.label(hit_rt);
+                                                if st.compacted {
+                                                    ui.separator();
+                                                    ui.label(
+                                                        egui::RichText::new("Compaction: 圧縮")
+                                                            .small()
+                                                            .strong()
+                                                            .color(palette.warn),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    }
                 }
             }
             DetailTab::HeavyTools => {
@@ -2580,6 +3297,7 @@ mod tests {
         MonitorSnapshot {
             index,
             selected_id: Some(conv_id),
+            selected_project_root: None,
             analysis: Some(analysis),
             follow_latest: true,
             paused: false,
@@ -2592,6 +3310,9 @@ mod tests {
             usage_loading: false,
             customizations: None,
             customizations_loading: false,
+            project_customizations: None,
+            project_customizations_root: None,
+            project_customizations_loading: false,
         }
     }
 
@@ -2607,6 +3328,10 @@ mod tests {
             main_tab: MainTab::Realtime,
             detail_tab: DetailTab::Steps,
             steps_newest_first: true,
+            step_type_filter: StepTypeFilter::All,
+            step_search_query: String::new(),
+            selected_step: None,
+            step_preview_open: true,
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
@@ -2631,7 +3356,9 @@ mod tests {
             config_status_message: None,
             config_dirty_since: None,
             project_filter: String::new(),
+            surface_filter: [true; 4],
             search_query: String::new(),
+            focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
             export_dir_override: None,
@@ -3248,7 +3975,10 @@ mod tests {
                     .iter()
                     .find(|(t, _, _)| t == tab_label)
                     .unwrap_or_else(|| {
-                        panic!("missing detail tab '{tab_label}' at viewport {viewport:?}")
+                        let rendered: Vec<&str> = texts.iter().map(|(t, _, _)| t.as_str()).collect();
+                        panic!(
+                            "missing detail tab '{tab_label}' at viewport {viewport:?}; rendered={rendered:?}"
+                        )
                     });
                 assert!(
                     rect.top() >= clip.top() - 0.5 && rect.bottom() <= clip.bottom() + 0.5,
@@ -3541,6 +4271,10 @@ mod tests {
             main_tab: MainTab::Realtime,
             detail_tab: DetailTab::Steps,
             steps_newest_first: true,
+            step_type_filter: StepTypeFilter::All,
+            step_search_query: String::new(),
+            selected_step: None,
+            step_preview_open: true,
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
@@ -3565,7 +4299,9 @@ mod tests {
             config_status_message: None,
             config_dirty_since: None,
             project_filter: String::new(),
+            surface_filter: [true; 4],
             search_query: String::new(),
+            focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
             export_dir_override: None,
@@ -4234,7 +4970,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_18_cli_override_does_not_write_back_to_config() {
+    fn gui_22_cli_override_does_not_write_back_to_config() {
         let (_tmp, mut app) = make_test_app();
         let cfg_dir = tempfile::TempDir::new().unwrap();
         let cfg_path = cfg_dir.path().join("config.json");
@@ -4278,7 +5014,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_19_export_save_writes_file_and_blocks_gemini_dir() {
+    fn gui_23_export_save_writes_file_and_blocks_gemini_dir() {
         let (tmp_gemini, mut app) = make_test_app();
         let ctx = egui::Context::default();
 
@@ -4299,5 +5035,876 @@ mod tests {
         let saved_path = PathBuf::from(msg.trim_start_matches("保存しました: "));
         assert!(saved_path.is_file());
         assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), "# exported");
+    }
+
+    fn wait_for_monitor_state<F>(handle: &MonitorHandle, mut pred: F) -> MonitorSnapshot
+    where
+        F: FnMut(&MonitorSnapshot) -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = handle.snapshot();
+            if pred(&snap) {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for MonitorHandle snapshot state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn key_press_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// GUI-18: Step type filter + keyword search composite filtering, row selection,
+    /// collapsible detail preview (full summary, timestamp, token breakdown, Hit%), and clear.
+    #[test]
+    fn gui_18_steps_filter_search_and_collapsible_preview() {
+        let (_tmp, mut app) = make_test_app();
+        let mut snap = sample_snapshot();
+        let long_summary = format!("LONG_PREVIEW_HEAD_{}_LONG_PREVIEW_TAIL", "x".repeat(140));
+        if let Some(a) = snap.analysis.as_mut() {
+            a.step_summaries = vec![
+                StepSummary {
+                    step_index: 0,
+                    step_type: "USER_INPUT".to_string(),
+                    source: "USER".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-11-22T14:55:00Z".to_string()),
+                    prompt_tokens: 0,
+                    uncached_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    est_tokens: 100,
+                    compacted: false,
+                    summary: "alpha user prompt".to_string(),
+                },
+                StepSummary {
+                    step_index: 1,
+                    step_type: "PLANNER_RESPONSE".to_string(),
+                    source: "MODEL".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-11-22T14:56:00Z".to_string()),
+                    prompt_tokens: 120_000,
+                    uncached_tokens: 20_000,
+                    cached_tokens: 100_000,
+                    output_tokens: 1_200,
+                    est_tokens: 1_200,
+                    compacted: false,
+                    summary: long_summary.clone(),
+                },
+                StepSummary {
+                    step_index: 2,
+                    step_type: "GENERIC".to_string(),
+                    source: "TOOL".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-11-22T14:57:00Z".to_string()),
+                    prompt_tokens: 0,
+                    uncached_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    est_tokens: 500,
+                    compacted: false,
+                    summary: "alpha tool output".to_string(),
+                },
+                StepSummary {
+                    step_index: 3,
+                    step_type: "CHECKPOINT".to_string(),
+                    source: "SYSTEM".to_string(),
+                    status: "DONE".to_string(),
+                    created_at: Some("2026-11-22T14:58:00Z".to_string()),
+                    prompt_tokens: 0,
+                    uncached_tokens: 0,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    est_tokens: 200,
+                    compacted: true,
+                    summary: "compaction summary".to_string(),
+                },
+            ];
+        }
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let viewport = egui::vec2(1400.0, 1200.0);
+
+        let run_frame = |app: &mut AgyMonitorApp, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, &snap);
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            texts
+        };
+
+        // Initial settle: all 4 rows present
+        let _ = run_frame(&mut app, vec![]);
+        let texts_all = run_frame(&mut app, vec![]);
+        assert!(texts_all.iter().any(|(t, _, _)| t == "alpha user prompt"));
+        assert!(texts_all.iter().any(|(t, _, _)| t == "alpha tool output"));
+        assert!(texts_all.iter().any(|(t, _, _)| t == "compaction summary"));
+
+        // Composite filter: Tool + keyword "alpha" -> only step 2 ("alpha tool output") matches
+        app.step_type_filter = StepTypeFilter::Tool;
+        app.step_search_query = "alpha".to_string();
+        let texts_tool = run_frame(&mut app, vec![]);
+        assert!(texts_tool.iter().any(|(t, _, _)| t == "alpha tool output"));
+        assert!(!texts_tool.iter().any(|(t, _, _)| t == "alpha user prompt"));
+        assert!(!texts_tool.iter().any(|(t, _, _)| t == "compaction summary"));
+        assert!(
+            texts_tool
+                .iter()
+                .any(|(t, _, _)| t == "絞り込み結果: 1 / 4 件")
+        );
+
+        // Compaction-only filter without keyword -> only step 3
+        app.step_type_filter = StepTypeFilter::CompactionOnly;
+        app.step_search_query.clear();
+        let texts_comp = run_frame(&mut app, vec![]);
+        assert!(texts_comp.iter().any(|(t, _, _)| t == "compaction summary"));
+        assert!(!texts_comp.iter().any(|(t, _, _)| t == "alpha tool output"));
+
+        // Switch to Planner filter and click Step# 1 to open full detail preview
+        app.step_type_filter = StepTypeFilter::Planner;
+        let texts_planner = run_frame(&mut app, vec![]);
+        let header_y = texts_planner
+            .iter()
+            .find(|(t, _, _)| t == "Step#")
+            .expect("Step# header")
+            .1
+            .bottom();
+        let step1_pos = texts_planner
+            .iter()
+            .find(|(t, r, _)| t == "1" && r.left() >= 280.0 && r.top() > header_y)
+            .expect("Step# 1 button below header")
+            .1
+            .center();
+        let _ = run_frame(&mut app, click_events(step1_pos));
+        let texts_preview = run_frame(&mut app, vec![]);
+        assert_eq!(
+            app.selected_step,
+            Some((snap.selected_id.clone().unwrap(), 1))
+        );
+        assert!(
+            texts_preview
+                .iter()
+                .any(|(t, _, _)| t.contains("Step #1 詳細プレビュー (PLANNER_RESPONSE)")),
+            "preview header must render"
+        );
+        assert!(
+            texts_preview
+                .iter()
+                .any(|(t, _, _)| t.contains("LONG_PREVIEW_TAIL")),
+            "preview must show untruncated full summary"
+        );
+        assert!(
+            texts_preview
+                .iter()
+                .any(|(t, _, _)| t.contains("Prompt: 120.0k") && t.contains("Cached: 100.0k")),
+            "preview must show token breakdown"
+        );
+        assert!(
+            texts_preview
+                .iter()
+                .any(|(t, _, _)| t.contains("Hit%: 83.3%")),
+            "preview must show Hit%"
+        );
+
+        // Collapse preview by clicking its toggle header
+        let toggle_pos = texts_preview
+            .iter()
+            .find(|(t, _, _)| t.contains("Step #1 詳細プレビュー"))
+            .expect("preview toggle button")
+            .1
+            .center();
+        let _ = run_frame(&mut app, click_events(toggle_pos));
+        let texts_collapsed = run_frame(&mut app, vec![]);
+        assert!(!app.step_preview_open);
+        assert!(
+            !texts_collapsed
+                .iter()
+                .any(|(t, _, _)| t.contains("LONG_PREVIEW_TAIL")),
+            "collapsed preview must hide body"
+        );
+    }
+
+    /// GUI-19: Sidebar Surface filter toggles, pinned session group at top,
+    /// missing pinned IDs ignored, filters apply to pinned sessions, unpin, and 50-pin cap.
+    #[test]
+    fn gui_19_sidebar_surface_filter_and_pinned_group() {
+        let (_tmp, mut app) = make_test_app();
+        let mut snap = sample_snapshot();
+        let template = snap.index.roots[0].summary.clone();
+
+        let make_root = |id: &str, title: &str, surface: Surface, mtime: i64| SessionTreeNode {
+            summary: SessionSummary {
+                conversation_id: id.to_string(),
+                display_title: title.to_string(),
+                surface,
+                effective_mtime_ms: mtime,
+                model_label: String::new(),
+                ..template.clone()
+            },
+            children: vec![],
+        };
+
+        let n_app = make_root("id-app", "App Session One", Surface::App, 3000);
+        let n_cli = make_root("id-cli", "CLI Session Two", Surface::Cli, 2000);
+        let n_ide = make_root("id-ide", "IDE Session Three", Surface::Ide, 1000);
+
+        snap.index.by_id.clear();
+        snap.index
+            .by_id
+            .insert("id-app".to_string(), n_app.summary.clone());
+        snap.index
+            .by_id
+            .insert("id-cli".to_string(), n_cli.summary.clone());
+        snap.index
+            .by_id
+            .insert("id-ide".to_string(), n_ide.summary.clone());
+        snap.index.roots = vec![n_app, n_cli, n_ide];
+        snap.selected_id = Some("id-app".to_string());
+
+        // Pre-seed a non-existent pinned ID to verify it is ignored cleanly at render time
+        app.pinned_session_ids = vec!["non-existent-id".to_string()];
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let viewport = egui::vec2(1280.0, 820.0);
+
+        let run_frame = |app: &mut AgyMonitorApp, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, &snap);
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            texts
+        };
+
+        let _ = run_frame(&mut app, vec![]);
+        let texts_init = run_frame(&mut app, vec![]);
+        // Missing pinned ID must not create a "ピン留め" header
+        assert!(!texts_init.iter().any(|(t, _, _)| t.starts_with("ピン留め")));
+        assert!(
+            texts_init
+                .iter()
+                .any(|(t, _, _)| t.contains("App Session One"))
+        );
+        assert!(
+            texts_init
+                .iter()
+                .any(|(t, _, _)| t.contains("CLI Session Two"))
+        );
+        assert!(
+            texts_init
+                .iter()
+                .any(|(t, _, _)| t.contains("IDE Session Three"))
+        );
+
+        // Pin "id-ide" (originally 3rd) -> must move above "id-app" under "ピン留め (1)"
+        assert_eq!(app.toggle_pin("id-ide"), PinToggleResult::Pinned);
+        assert!(app.config_dirty_since.is_some());
+        let texts_pinned = run_frame(&mut app, vec![]);
+        assert!(texts_pinned.iter().any(|(t, _, _)| t == "ピン留め (1)"));
+        let y_ide = texts_pinned
+            .iter()
+            .find(|(t, r, _)| r.left() < 290.0 && t.contains("IDE Session Three"))
+            .expect("pinned IDE session")
+            .1
+            .top();
+        let y_app = texts_pinned
+            .iter()
+            .find(|(t, r, _)| r.left() < 290.0 && t.contains("App Session One"))
+            .expect("normal App session")
+            .1
+            .top();
+        assert!(
+            y_ide < y_app,
+            "pinned session ({y_ide}) must render above normal list ({y_app})"
+        );
+        // Pinned root must not be duplicated in normal list
+        let ide_count = texts_pinned
+            .iter()
+            .filter(|(t, r, _)| r.left() < 290.0 && t.contains("IDE Session Three"))
+            .count();
+        assert_eq!(ide_count, 1, "pinned root must not appear twice");
+
+        // Toggle off IDE surface -> pinned IDE session must also be filtered out
+        let ide_btn = texts_pinned
+            .iter()
+            .find(|(t, r, _)| r.left() < 290.0 && t == "IDE")
+            .expect("IDE surface toggle")
+            .1
+            .center();
+        let _ = run_frame(&mut app, click_events(ide_btn));
+        let texts_no_ide = run_frame(&mut app, vec![]);
+        assert!(!app.surface_enabled(Surface::Ide));
+        assert!(
+            !texts_no_ide
+                .iter()
+                .any(|(t, r, _)| r.left() < 290.0 && t.contains("IDE Session Three")),
+            "surface filter must also apply to pinned sessions"
+        );
+        assert!(
+            !texts_no_ide
+                .iter()
+                .any(|(t, r, _)| r.left() < 290.0 && t.starts_with("ピン留め"))
+        );
+
+        // Re-enable IDE and apply search query -> search query applies to pinned too
+        app.surface_filter[surface_index(Surface::Ide)] = true;
+        app.search_query = "CLI".to_string();
+        let texts_search = run_frame(&mut app, vec![]);
+        assert!(
+            texts_search
+                .iter()
+                .any(|(t, r, _)| r.left() < 290.0 && t.contains("CLI Session Two"))
+        );
+        assert!(
+            !texts_search
+                .iter()
+                .any(|(t, r, _)| r.left() < 290.0 && t.contains("IDE Session Three"))
+        );
+        app.search_query.clear();
+
+        // Pinning a subagent child while parent is expanded must not duplicate the child row
+        // (neither when only child is pinned nor when both parent and child are pinned).
+        let mut snap_with_child = snap.clone();
+        let child_sub = SessionSummary {
+            conversation_id: "id-app-child".to_string(),
+            display_title: "App Subagent Child".to_string(),
+            surface: Surface::App,
+            effective_mtime_ms: 2500,
+            parent_conversation_id: "id-app".to_string(),
+            is_subagent: true,
+            nesting_depth: 1,
+            model_label: String::new(),
+            ..template
+        };
+        snap_with_child
+            .index
+            .by_id
+            .insert("id-app-child".to_string(), child_sub.clone());
+        snap_with_child.index.roots[0].children.push(child_sub);
+        app.expanded_roots.insert("id-app".to_string());
+        app.pinned_session_ids = vec!["id-app-child".to_string()];
+
+        let run_child_frame = |app: &mut AgyMonitorApp| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, &snap_with_child);
+            });
+            let texts = collect_rendered_texts(&output.shapes);
+            output.textures_delta.clear();
+            texts
+        };
+
+        let texts_pinned_child = run_child_frame(&mut app);
+        let child_render_count = texts_pinned_child
+            .iter()
+            .filter(|(t, r, _)| r.left() < 290.0 && t.contains("App Subagent Child"))
+            .count();
+        assert_eq!(
+            child_render_count, 1,
+            "pinned child must render once in Pinned group and not duplicate under expanded parent"
+        );
+        let visible_ids = app.visible_sidebar_session_ids(&snap_with_child);
+        assert_eq!(
+            visible_ids
+                .iter()
+                .filter(|id| id.as_str() == "id-app-child")
+                .count(),
+            1,
+            "visible_sidebar_session_ids must not duplicate pinned child"
+        );
+
+        // Both parent and child pinned -> still rendered once each without duplication
+        app.pinned_session_ids = vec!["id-app".to_string(), "id-app-child".to_string()];
+        let texts_both_pinned = run_child_frame(&mut app);
+        let child_render_count_both = texts_both_pinned
+            .iter()
+            .filter(|(t, r, _)| r.left() < 290.0 && t.contains("App Subagent Child"))
+            .count();
+        assert_eq!(
+            child_render_count_both, 1,
+            "pinned child must not duplicate inside Pinned group when parent is also pinned"
+        );
+        assert_eq!(
+            app.visible_sidebar_session_ids(&snap_with_child)
+                .iter()
+                .filter(|id| id.as_str() == "id-app-child")
+                .count(),
+            1
+        );
+
+        // Fill pins to 50 -> further pin attempts rejected
+        app.pinned_session_ids = (0..MAX_PINNED_SESSIONS)
+            .map(|i| format!("dummy-pin-{i}"))
+            .collect();
+        assert_eq!(app.toggle_pin("id-app"), PinToggleResult::LimitReached);
+        assert_eq!(app.pinned_session_ids.len(), MAX_PINNED_SESSIONS);
+    }
+
+    /// GUI-20: Keyboard shortcuts fire normally (Ctrl+F, Ctrl+Shift+M, F5, Ctrl+R, Space, Up/Down)
+    /// and Space / Up / Down are suppressed while a text input has keyboard focus.
+    #[test]
+    fn gui_20_keyboard_shortcuts_fire_and_suppress_during_text_input() {
+        let tmp = TempDir::new().unwrap();
+        let id1 = "11111111-1111-1111-1111-111111111111".to_string();
+        let id2 = "22222222-2222-2222-2222-222222222222".to_string();
+        let child1 = "33333333-3333-3333-3333-333333333333".to_string();
+        for (id, title) in [
+            (&id1, "First Session"),
+            (&id2, "Second Session"),
+            (&child1, "Pinned Child Session"),
+        ] {
+            let logs = tmp
+                .path()
+                .join("antigravity")
+                .join("brain")
+                .join(id)
+                .join(".system_generated")
+                .join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(
+                logs.join("transcript.jsonl"),
+                format!(
+                    "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-02T10:00:00Z\",\"content\":\"{title}\"}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let paths = GeminiPaths::from_gemini_dir(tmp.path());
+        let gemini_root = paths.gemini_dir.clone();
+        let notify_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify_clone = Arc::clone(&notify_count);
+        let mut config = MonitorConfig::new(paths);
+        config.poll_interval = Duration::from_secs(60);
+        config.notify = Some(Arc::new(move || {
+            notify_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let monitor = MonitorHandle::start(config);
+
+        let wait_for_notify_above = |threshold: usize| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let current = notify_count.load(std::sync::atomic::Ordering::SeqCst);
+                if current > threshold {
+                    return current;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for monitor notify count > {threshold}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Wait until initial poll completes
+        let _ = wait_for_monitor_state(&monitor, |s| s.last_updated_at.is_some());
+
+        let mut app = AgyMonitorApp {
+            monitor,
+            main_tab: MainTab::Realtime,
+            detail_tab: DetailTab::Steps,
+            steps_newest_first: true,
+            step_type_filter: StepTypeFilter::All,
+            step_search_query: String::new(),
+            selected_step: None,
+            step_preview_open: true,
+            theme_mode: ThemeMode::Dark,
+            always_on_top: false,
+            compact_mode: false,
+            persisted_always_on_top: false,
+            persisted_compact_mode: false,
+            cli_always_on_top_override: false,
+            cli_compact_override: false,
+            saved_normal_size: egui::vec2(
+                crate::config::DEFAULT_NORMAL_SIZE[0],
+                crate::config::DEFAULT_NORMAL_SIZE[1],
+            ),
+            saved_normal_pos: None,
+            sidebar_width: crate::config::DEFAULT_SIDEBAR_WIDTH,
+            poll_interval_secs: crate::config::DEFAULT_POLL_INTERVAL_SECS,
+            alert_config: AlertConfig::default(),
+            pinned_session_ids: Vec::new(),
+            alert_states: HashMap::new(),
+            settings_open: false,
+            config_path: None,
+            gemini_root,
+            autosave_suppressed: false,
+            config_status_message: None,
+            config_dirty_since: None,
+            project_filter: String::new(),
+            surface_filter: [true; 4],
+            search_query: String::new(),
+            focus_sidebar_search: false,
+            expanded_roots: HashSet::new(),
+            copied_until: None,
+            export_dir_override: None,
+            export_notice: None,
+            usage_view_state: UsageViewState::default(),
+            phase2_initialized: false,
+        };
+
+        // Construct deterministic snapshot with id1 above id2
+        let mut snap = sample_snapshot();
+        let template = snap.index.roots[0].summary.clone();
+        let s1 = SessionSummary {
+            conversation_id: id1.clone(),
+            display_title: "First Session".to_string(),
+            effective_mtime_ms: 2000,
+            ..template.clone()
+        };
+        let s2 = SessionSummary {
+            conversation_id: id2.clone(),
+            display_title: "Second Session".to_string(),
+            effective_mtime_ms: 1000,
+            ..template.clone()
+        };
+        let c1 = SessionSummary {
+            conversation_id: child1.clone(),
+            display_title: "Pinned Child Session".to_string(),
+            effective_mtime_ms: 1500,
+            parent_conversation_id: id1.clone(),
+            is_subagent: true,
+            nesting_depth: 1,
+            ..template
+        };
+        snap.index.by_id.clear();
+        snap.index.by_id.insert(id1.clone(), s1.clone());
+        snap.index.by_id.insert(id2.clone(), s2.clone());
+        snap.index.by_id.insert(child1.clone(), c1.clone());
+        snap.index.roots = vec![
+            SessionTreeNode {
+                summary: s1,
+                children: vec![c1],
+            },
+            SessionTreeNode {
+                summary: s2,
+                children: vec![],
+            },
+        ];
+        snap.selected_id = Some(id1.clone());
+        snap.paused = false;
+
+        let ctx = egui::Context::default();
+        install_japanese_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        let viewport = egui::vec2(1280.0, 820.0);
+
+        let run_frame = |app: &mut AgyMonitorApp, s: &MonitorSnapshot, events: Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw_input, |ui| {
+                app.render_ui(ui, s);
+            });
+            output.textures_delta.clear();
+        };
+
+        // Settle frame (no focus)
+        run_frame(&mut app, &snap, vec![]);
+        assert!(!ctx.egui_wants_keyboard_input());
+
+        // 1. Space toggles paused when no text input is focused
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::Space, egui::Modifiers::NONE)],
+        );
+        let live_after_space = wait_for_monitor_state(&app.monitor, |s| s.paused);
+        assert!(live_after_space.paused);
+        snap.paused = true;
+
+        // 2. Down moves selection from id1 to id2
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let live_after_down = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id2.as_str())
+        });
+        assert_eq!(live_after_down.selected_id.as_deref(), Some(id2.as_str()));
+        assert!(!live_after_down.follow_latest);
+        snap.selected_id = Some(id2.clone());
+
+        // 3. Up moves selection back from id2 to id1
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        let live_after_up = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id1.as_str())
+        });
+        assert_eq!(live_after_up.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        // 3b. With child1 pinned and parent id1 expanded, Down/Up traverses [child1, id1, id2] without oscillation
+        app.pinned_session_ids = vec![child1.clone()];
+        app.expanded_roots.insert(id1.clone());
+        assert_eq!(
+            app.visible_sidebar_session_ids(&snap),
+            vec![child1.clone(), id1.clone(), id2.clone()]
+        );
+        snap.selected_id = Some(child1.clone());
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let live_step1 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id1.as_str())
+        });
+        assert_eq!(live_step1.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        let live_step2 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id2.as_str())
+        });
+        assert_eq!(live_step2.selected_id.as_deref(), Some(id2.as_str()));
+        snap.selected_id = Some(id2.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        let live_back1 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(id1.as_str())
+        });
+        assert_eq!(live_back1.selected_id.as_deref(), Some(id1.as_str()));
+        snap.selected_id = Some(id1.clone());
+
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        let live_back2 = wait_for_monitor_state(&app.monitor, |s| {
+            s.selected_id.as_deref() == Some(child1.as_str())
+        });
+        assert_eq!(live_back2.selected_id.as_deref(), Some(child1.as_str()));
+        app.pinned_session_ids.clear();
+        app.expanded_roots.clear();
+        snap.selected_id = Some(id1.clone());
+
+        // 4. Ctrl+Shift+M toggles compact mode on and off
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(
+                egui::Key::M,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+        );
+        assert!(app.compact_mode);
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(
+                egui::Key::M,
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            )],
+        );
+        assert!(!app.compact_mode);
+
+        // 5. F5 and Ctrl+R trigger manual refresh (notify count increments)
+        let notifies_before = notify_count.load(std::sync::atomic::Ordering::SeqCst);
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::F5, egui::Modifiers::NONE)],
+        );
+        let notifies_after_f5 = wait_for_notify_above(notifies_before);
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::R, egui::Modifiers::COMMAND)],
+        );
+        let _ = wait_for_notify_above(notifies_after_f5);
+
+        // 6. Ctrl+F focuses sidebar search input
+        run_frame(
+            &mut app,
+            &snap,
+            vec![key_press_event(egui::Key::F, egui::Modifiers::COMMAND)],
+        );
+        run_frame(&mut app, &snap, vec![]);
+        assert!(
+            ctx.egui_wants_keyboard_input(),
+            "Ctrl+F must focus sidebar search input"
+        );
+
+        // 7. While text input is focused, Space and Down must be suppressed
+        let paused_before = app.monitor.snapshot().paused;
+        let selected_before = app.monitor.snapshot().selected_id.clone();
+        run_frame(
+            &mut app,
+            &snap,
+            vec![
+                key_press_event(egui::Key::Space, egui::Modifiers::NONE),
+                key_press_event(egui::Key::ArrowDown, egui::Modifiers::NONE),
+            ],
+        );
+        // Send a barrier RefreshNow and wait for it to process so any spurious commands would have run
+        let barrier_before = notify_count.load(std::sync::atomic::Ordering::SeqCst);
+        app.monitor.send(MonitorCommand::RefreshNow);
+        let _ = wait_for_notify_above(barrier_before);
+        let after_barrier = app.monitor.snapshot();
+        assert_eq!(
+            after_barrier.paused, paused_before,
+            "Space must not toggle pause while text input is focused"
+        );
+        assert_eq!(
+            after_barrier.selected_id, selected_before,
+            "Down must not change selection while text input is focused"
+        );
+    }
+
+    /// GUI-21: Expanding the step detail preview in narrow viewports preserves all 3 detail tabs,
+    /// keeps the steps table >= 80pt visible, and renders the preview panel without clipping.
+    #[test]
+    fn gui_21_narrow_viewport_step_preview_keeps_table_and_tabs_unclipped() {
+        let mut snap = sample_snapshot_with_60_steps();
+        let root_id = snap.selected_id.clone().unwrap();
+        let short_title = "狭幅ペイン検証";
+        if let Some(s) = snap.index.by_id.get_mut(&root_id) {
+            s.display_title = short_title.to_string();
+        }
+        if let Some(node) = snap.index.roots.first_mut() {
+            node.summary.display_title = short_title.to_string();
+        }
+        if let Some(a) = snap.analysis.as_mut()
+            && let Some(last) = a.step_summaries.last_mut()
+        {
+            last.summary = "NARROW_PREVIEW_FULL_TEXT_MARKER".to_string();
+        }
+
+        for viewport in [egui::vec2(580.0, 620.0), egui::vec2(620.0, 660.0)] {
+            let (_tmp, mut app) = make_test_app();
+            app.selected_step = Some((root_id.clone(), 59));
+            app.step_preview_open = true;
+
+            let ctx = egui::Context::default();
+            install_japanese_fonts(&ctx);
+            apply_theme(&ctx, ThemeMode::Dark);
+
+            let run_frame = |app: &mut AgyMonitorApp| {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw_input, |ui| {
+                    app.render_ui(ui, &snap);
+                });
+                let texts = collect_rendered_texts(&output.shapes);
+                output.textures_delta.clear();
+                texts
+            };
+
+            let _ = run_frame(&mut app);
+            let texts = run_frame(&mut app);
+
+            for tab_label in [
+                "ステップ明細 (60)",
+                "重いツール Top 15 (1)",
+                "サブエージェント (0)",
+            ] {
+                let (_, rect, clip) = texts
+                    .iter()
+                    .find(|(t, _, _)| t == tab_label)
+                    .unwrap_or_else(|| {
+                        let rendered: Vec<&str> = texts.iter().map(|(t, _, _)| t.as_str()).collect();
+                        panic!(
+                            "missing detail tab '{tab_label}' at viewport {viewport:?}; rendered={rendered:?}"
+                        )
+                    });
+                assert!(
+                    rect.top() >= clip.top() - 0.5 && rect.bottom() <= clip.bottom() + 0.5,
+                    "tab '{tab_label}' clipped at {viewport:?}: rect={rect:?}, clip={clip:?}"
+                );
+            }
+
+            let (_, step59_rect, step59_clip) = texts
+                .iter()
+                .find(|(t, r, _)| t == "59" && r.left() >= 280.0)
+                .unwrap_or_else(|| panic!("expected Step# 59 visible at {viewport:?}"));
+            assert!(
+                step59_clip.height() >= 80.0,
+                "steps table height too small with preview open at {viewport:?}: {}",
+                step59_clip.height()
+            );
+            assert!(
+                step59_rect.top() >= step59_clip.top() - 0.5
+                    && step59_rect.bottom() <= step59_clip.bottom() + 0.5,
+                "Step# 59 clipped at {viewport:?}"
+            );
+
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("Step #59 詳細プレビュー")),
+                "preview header must be visible at {viewport:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _, _)| t.contains("NARROW_PREVIEW_FULL_TEXT_MARKER")),
+                "preview body must be visible at {viewport:?}"
+            );
+        }
     }
 }

@@ -1068,6 +1068,8 @@ mod tests {
                 output_tokens: 5_000,
                 compaction_count: 1,
             }],
+            heavy_tools: Vec::new(),
+            sessions: Vec::new(),
             truncated: false,
         }
     }
