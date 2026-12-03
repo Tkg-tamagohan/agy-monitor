@@ -202,8 +202,8 @@ fn scale_customization_always_to_budget(
         &mut breakdown.custom_agents,
     ];
 
-    let total_u128 = total as u128;
-    let budget_u128 = budget as u128;
+    let total_u128 = u128::from(total);
+    let budget_u128 = u128::from(budget);
     let mut floored = [0u64; 5];
     let mut remainders = [(0u128, 0usize); 5];
     let mut floored_sum: u64 = 0;
@@ -214,7 +214,7 @@ fn scale_customization_always_to_budget(
             remainders[idx] = (0, idx);
             continue;
         }
-        let numerator = (orig as u128) * budget_u128;
+        let numerator = u128::from(orig) * budget_u128;
         let q = (numerator / total_u128) as u64;
         let r = numerator % total_u128;
         floored[idx] = q;
@@ -998,34 +998,35 @@ pub(crate) fn analyze_conversation_with_meta_and_customizations(
         }
 
         // Final planner step + trailing steps
-        let last_idx = *planner_indices.last().unwrap();
-        let last_step = &steps[last_idx];
-        let last_prompt =
-            last_step.input_tokens.unwrap_or(0) + last_step.cache_read_tokens.unwrap_or(0);
-        let last_out = last_step.output_tokens.unwrap_or(0);
-        let (rep, thk, tca) = split_planner_output(last_step, last_out);
-        buckets.agent_replies += rep;
-        buckets.agent_thinking += thk;
-        buckets.tool_call_args += tca;
+        if let Some(&last_idx) = planner_indices.last() {
+            let last_step = &steps[last_idx];
+            let last_prompt =
+                last_step.input_tokens.unwrap_or(0) + last_step.cache_read_tokens.unwrap_or(0);
+            let last_out = last_step.output_tokens.unwrap_or(0);
+            let (rep, thk, tca) = split_planner_output(last_step, last_out);
+            buckets.agent_replies += rep;
+            buckets.agent_thinking += thk;
+            buckets.tool_call_args += tca;
 
-        let mut trailing_tokens: u64 = 0;
-        let last_calls = last_step.tool_calls.as_deref().unwrap_or(&[]);
-        let mut trailing_offset = 0usize;
-        let last_step_index = last_step.step_index.unwrap_or(last_idx as u64);
-        for st in steps.iter().skip(last_idx + 1) {
-            let tok = est_step_tokens(st);
-            trailing_tokens += tok;
-            attribute_raw_step(
-                st,
-                tok,
-                Some((last_calls, &mut trailing_offset, last_step_index)),
-                &mut buckets,
-                &mut heavy_tool_calls,
-            );
+            let mut trailing_tokens: u64 = 0;
+            let last_calls = last_step.tool_calls.as_deref().unwrap_or(&[]);
+            let mut trailing_offset = 0usize;
+            let last_step_index = last_step.step_index.unwrap_or(last_idx as u64);
+            for st in steps.iter().skip(last_idx + 1) {
+                let tok = est_step_tokens(st);
+                trailing_tokens += tok;
+                attribute_raw_step(
+                    st,
+                    tok,
+                    Some((last_calls, &mut trailing_offset, last_step_index)),
+                    &mut buckets,
+                    &mut heavy_tool_calls,
+                );
+            }
+
+            let exact_target = last_prompt + last_out + trailing_tokens;
+            reconcile_active_buckets(&mut buckets, exact_target);
         }
-
-        let exact_target = last_prompt + last_out + trailing_tokens;
-        reconcile_active_buckets(&mut buckets, exact_target);
     }
 
     let used_tokens = buckets.active_total();
@@ -1458,6 +1459,7 @@ fn find_first_uuid(text: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use tempfile::TempDir;

@@ -303,13 +303,13 @@ pub struct AgyMonitorApp {
 }
 
 impl AgyMonitorApp {
-    pub fn new_with_overrides(
+    pub fn try_new_with_overrides(
         cc: &eframe::CreationContext<'_>,
         paths: GeminiPaths,
         config_path: Option<PathBuf>,
         loaded: ConfigLoadResult,
         overrides: CliRuntimeOverrides,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         install_japanese_fonts(&cc.egui_ctx);
         let mut app_cfg = loaded.config;
         app_cfg.sanitize();
@@ -323,14 +323,14 @@ impl AgyMonitorApp {
         monitor_cfg.notify = Some(Arc::new(move || {
             egui_ctx.request_repaint();
         }));
-        let monitor = MonitorHandle::start(monitor_cfg);
+        let monitor = MonitorHandle::try_start(monitor_cfg)?;
 
         let persisted_always_on_top = app_cfg.always_on_top;
         let persisted_compact_mode = app_cfg.compact_mode;
         let runtime_always_on_top = persisted_always_on_top || overrides.always_on_top;
         let runtime_compact_mode = persisted_compact_mode || overrides.compact_mode;
 
-        Self {
+        Ok(Self {
             monitor,
             main_tab: MainTab::Realtime,
             detail_tab: DetailTab::Steps,
@@ -373,7 +373,7 @@ impl AgyMonitorApp {
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
             frame_snapshot: None,
-        }
+        })
     }
 
     pub(crate) fn to_app_config(&self) -> AppConfig {
@@ -439,7 +439,7 @@ impl AgyMonitorApp {
         if elapsed >= CONFIG_SAVE_DEBOUNCE {
             self.flush_config_save();
         } else {
-            ctx.request_repaint_after(CONFIG_SAVE_DEBOUNCE - elapsed);
+            ctx.request_repaint_after(CONFIG_SAVE_DEBOUNCE.saturating_sub(elapsed));
         }
     }
 
@@ -1701,9 +1701,9 @@ impl AgyMonitorApp {
                 ui.add_space(8.0);
                 app.render_kpi_cards(ui, analysis, palette);
                 ui.add_space(8.0);
-                app.render_buckets_bar(ui, analysis, palette);
+                Self::render_buckets_bar(ui, analysis, palette);
                 ui.add_space(10.0);
-                app.render_plots(ui, analysis, palette, plot_h);
+                Self::render_plots(ui, analysis, palette, plot_h);
             };
 
             // Keep the monitor section fixed at the top while scrolling STEP details below.
@@ -1741,7 +1741,10 @@ impl AgyMonitorApp {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GUI 描画ヘルパーの引数構造体化は別 PR で対応する"
+    )]
     fn render_session_header(
         &mut self,
         ctx: &egui::Context,
@@ -1795,7 +1798,8 @@ impl AgyMonitorApp {
                 if let Some(raw_slug) = analysis.model.raw_model_slug.as_deref()
                     && !raw_slug.is_empty()
                 {
-                    tooltip.push_str(&format!("\n生 slug: {raw_slug}"));
+                    use std::fmt::Write;
+                    let _ = write!(tooltip, "\n生 slug: {raw_slug}");
                 }
                 tooltip.push_str("\nmodels.rs の lookup_model_id への登録候補です。");
                 badge_resp.on_hover_text(tooltip);
@@ -2119,12 +2123,7 @@ impl AgyMonitorApp {
         }
     }
 
-    fn render_buckets_bar(
-        &self,
-        ui: &mut egui::Ui,
-        analysis: &ConversationAnalysis,
-        palette: &Palette,
-    ) {
+    fn render_buckets_bar(ui: &mut egui::Ui, analysis: &ConversationAnalysis, palette: &Palette) {
         let b = &analysis.buckets;
         let custom_total = b
             .customization_breakdown
@@ -2171,7 +2170,7 @@ impl AgyMonitorApp {
                     let w = if idx == segments.len() - 1 {
                         remain
                     } else {
-                        (((*val as f64 / total as f64) * bar_w as f64) as f32)
+                        (((*val as f64 / total as f64) * f64::from(bar_w)) as f32)
                             .max(1.0)
                             .min(remain)
                     };
@@ -2202,7 +2201,6 @@ impl AgyMonitorApp {
     }
 
     fn render_plots(
-        &self,
         ui: &mut egui::Ui,
         analysis: &ConversationAnalysis,
         palette: &Palette,
@@ -3088,6 +3086,7 @@ fn format_elapsed_since(raw_rfc3339: Option<&str>, now: DateTime<Utc>) -> String
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use agy_core::analyzer::{
@@ -3349,7 +3348,7 @@ mod tests {
         let gemini_root = paths.gemini_dir.clone();
         let mut config = MonitorConfig::new(paths);
         config.poll_interval = Duration::from_secs(60);
-        let monitor = MonitorHandle::start(config);
+        let monitor = MonitorHandle::try_start(config).expect("failed to start monitor handle");
         let app = AgyMonitorApp {
             monitor,
             main_tab: MainTab::Realtime,
@@ -4295,7 +4294,7 @@ mod tests {
         let gemini_root = paths.gemini_dir.clone();
         let mut config = MonitorConfig::new(paths);
         config.poll_interval = Duration::from_secs(60);
-        let monitor = MonitorHandle::start(config);
+        let monitor = MonitorHandle::try_start(config).expect("failed to start monitor handle");
         let mut app = AgyMonitorApp {
             monitor,
             main_tab: MainTab::Realtime,
@@ -4621,42 +4620,44 @@ mod tests {
         );
 
         // Verify 55.0% (drop) is rendered with palette.warn while 90.0% (baseline) is not
-        fn find_text_color(
-            shapes: &[egui::epaint::ClippedShape],
-            target: &str,
-        ) -> Option<egui::Color32> {
-            fn walk(shape: &egui::Shape, target: &str) -> Option<egui::Color32> {
-                match shape {
-                    egui::Shape::Text(ts) => {
-                        if ts.galley.job.text == target {
-                            return ts
-                                .galley
-                                .job
-                                .sections
-                                .first()
-                                .map(|sec| sec.format.color)
-                                .filter(|c| *c != egui::Color32::PLACEHOLDER)
-                                .or(Some(ts.fallback_color));
+        {
+            fn find_text_color(
+                shapes: &[egui::epaint::ClippedShape],
+                target: &str,
+            ) -> Option<egui::Color32> {
+                fn walk(shape: &egui::Shape, target: &str) -> Option<egui::Color32> {
+                    match shape {
+                        egui::Shape::Text(ts) => {
+                            if ts.galley.job.text == target {
+                                return ts
+                                    .galley
+                                    .job
+                                    .sections
+                                    .first()
+                                    .map(|sec| sec.format.color)
+                                    .filter(|c| *c != egui::Color32::PLACEHOLDER)
+                                    .or(Some(ts.fallback_color));
+                            }
+                            None
                         }
-                        None
+                        egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
+                        _ => None,
                     }
-                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, target)),
-                    _ => None,
                 }
+                shapes.iter().find_map(|cs| walk(&cs.shape, target))
             }
-            shapes.iter().find_map(|cs| walk(&cs.shape, target))
-        }
 
-        assert_eq!(
-            find_text_color(&shapes, "55.0%"),
-            Some(palette.warn),
-            "cache drop step Hit% must be highlighted in palette.warn"
-        );
-        assert_ne!(
-            find_text_color(&shapes, "90.0%"),
-            Some(palette.warn),
-            "baseline step Hit% must not be highlighted in palette.warn"
-        );
+            assert_eq!(
+                find_text_color(&shapes, "55.0%"),
+                Some(palette.warn),
+                "cache drop step Hit% must be highlighted in palette.warn"
+            );
+            assert_ne!(
+                find_text_color(&shapes, "90.0%"),
+                Some(palette.warn),
+                "baseline step Hit% must not be highlighted in palette.warn"
+            );
+        }
 
         // Registered model should NOT render the unregistered ID badge
         let normal_snap = sample_snapshot();
@@ -5555,7 +5556,7 @@ mod tests {
         config.notify = Some(Arc::new(move || {
             notify_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
-        let monitor = MonitorHandle::start(config);
+        let monitor = MonitorHandle::try_start(config).expect("failed to start monitor handle");
 
         let wait_for_notify_above = |threshold: usize| {
             let deadline = Instant::now() + Duration::from_secs(2);

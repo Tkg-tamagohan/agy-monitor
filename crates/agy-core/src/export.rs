@@ -281,7 +281,7 @@ pub fn write_export_file_with_timestamp(
                     })?;
                 return Ok(candidate);
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(ExportError::Io {
                     path: candidate,
@@ -939,6 +939,7 @@ pub fn format_usage_report_markdown(report: &UsageReport) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use crate::analyzer::{

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::Write;
@@ -127,7 +129,7 @@ fn setup_session_index_fixture(count: usize, unregistered_brain_count: usize) ->
             } else {
                 String::new()
             };
-            let depth = if is_child { 1 } else { 0 };
+            let depth = i32::from(is_child);
             let agent = if is_child { "research-worker" } else { "" };
             let ws = if is_child { "" } else { workspaces[i % 3] };
             let title = format!("Session {i:03} 日本語タイトル確認");
@@ -389,6 +391,10 @@ fn setup_usage_fixture(
 
     let step_lines = build_large_transcript_lines(20);
     let transcript_payload = format!("{}\n", step_lines.join("\n"));
+    #[expect(
+        clippy::duration_suboptimal_units,
+        reason = "Unix エポック秒の基準時刻を秒単位で明示する"
+    )]
     let base_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000); // ~2026-11-06 UTC
     for i in 0..session_count {
         let id = conv_id_for(i);

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -1236,7 +1238,7 @@ fn usage_12_monitor_refresh_project_customizations_opt_in_and_isolated() {
         let _ = notify_tx.send(());
     }));
 
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // Wait for initial poll completion.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1358,7 +1360,7 @@ fn usage_13_project_scan_transition_preserves_root_result_pair_and_snapshot_reso
         let _ = notify_tx.send(());
     }));
 
-    let handle = MonitorHandle::start(cfg);
+    let handle = MonitorHandle::try_start(cfg).expect("failed to start monitor handle");
 
     // 1. Verify poller resolves selected_project_root off the UI thread.
     let init_deadline = Instant::now() + Duration::from_secs(5);

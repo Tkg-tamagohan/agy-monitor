@@ -219,7 +219,10 @@ pub fn render_usage_phase2(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GUI 描画ヘルパーの引数構造体化は別 PR で対応する"
+)]
 pub fn render_usage_phase2_with_project(
     ui: &mut egui::Ui,
     state: &mut UsageViewState,
@@ -934,7 +937,10 @@ fn render_sort_header(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GUI 描画ヘルパーの引数構造体化は別 PR で対応する"
+)]
 fn render_breakdown_table(
     ui: &mut egui::Ui,
     title: &str,
@@ -1042,7 +1048,7 @@ fn render_breakdown_table(
                         }
                         let resp = ui.selectable_label(is_selected, rich);
                         if resp.clicked() {
-                            clicked_row = Some((row.key.clone(), label_text.to_string()));
+                            clicked_row = Some((row.key.clone(), label_text.clone()));
                         }
                         if !row.key.is_empty() && row.key != row.label {
                             resp.on_hover_text(&row.key);
@@ -1791,6 +1797,7 @@ fn format_daily_hover_label(
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

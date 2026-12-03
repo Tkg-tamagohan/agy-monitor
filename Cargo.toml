@@ -22,3 +22,33 @@ url = "2"
 eframe = "0.37"
 egui_plot = "0.38"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+pedantic = { level = "warn", priority = -1 }
+
+# 数値変換（トークン割合の f64 計算、GUI 座標の f32 計算、有界カウンタ変換で意図的に使用）
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+
+# ワークスペース内部構成および egui UI 記述特性上ノイズになる pedantic 個別リント
+must_use_candidate = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+map_unwrap_or = "allow"
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+if_not_else = "allow"
+assert_is_empty = "allow"
+ref_option = "allow"
+match_same_arms = "allow"
+struct_excessive_bools = "allow"
+similar_names = "allow"
+single_match_else = "allow"

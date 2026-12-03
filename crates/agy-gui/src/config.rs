@@ -283,6 +283,10 @@ pub fn sanitize_window_pos_for_monitors(
 }
 
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Win32 モニタ作業領域と DPI 取得のため user32/shcore FFI を呼び出す"
+)]
 pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
     use std::ffi::c_void;
 
@@ -346,7 +350,9 @@ pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
         _rect: *mut Rect,
         lparam: Lparam,
     ) -> Bool {
-        // SAFETY: `lparam` points to the stack-allocated `EnumState` inside `connected_monitor_work_areas`.
+        // SAFETY:
+        // - 不変条件: `lparam` は `connected_monitor_work_areas` 内のスタック上 `EnumState` への有効かつ排他的な可変ポインタを指す。
+        // - 検証計画: Win32 FFI（`user32`、`shcore`）のため Miri は非適用。代替検証として `config.rs` の単体テスト群と Windows CI 実行で境界条件を確認する。
         let state = unsafe { &mut *(lparam as *mut EnumState) };
         let mut info = MonitorInfo {
             cb_size: std::mem::size_of::<MonitorInfo>() as u32,
@@ -354,16 +360,20 @@ pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
             rc_work: Rect::default(),
             dw_flags: 0,
         };
-        // SAFETY: `info.cb_size` is initialized to `size_of::<MonitorInfo>()`.
-        if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+        // SAFETY:
+        // - 不変条件: `info.cb_size` を `size_of::<MonitorInfo>()` で初期化済みであり、`&mut info` は有効な出力先である。
+        // - 検証計画: Win32 FFI（`user32`、`shcore`）のため Miri は非適用。代替検証として `config.rs` の単体テスト群と Windows CI 実行で境界条件を確認する。
+        if unsafe { GetMonitorInfoW(hmonitor, &raw mut info) } != 0 {
             let scale = if state.is_dpi_unaware {
                 1.0_f32
             } else {
                 let mut dpi_x: u32 = 96;
                 let mut dpi_y: u32 = 96;
-                // SAFETY: valid out-pointers for `GetDpiForMonitor`.
+                // SAFETY:
+                // - 不変条件: `dpi_x`・`dpi_y` は有効な出力ポインタであり、`hmonitor` は `EnumDisplayMonitors` から渡された有効なハンドルである。
+                // - 検証計画: Win32 FFI（`user32`、`shcore`）のため Miri は非適用。代替検証として `config.rs` の単体テスト群と Windows CI 実行で境界条件を確認する。
                 let hr = unsafe {
-                    GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                    GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y)
                 };
                 if hr == 0 && dpi_x > 0 {
                     (dpi_x as f32) / 96.0
@@ -381,7 +391,9 @@ pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
         1
     }
 
-    // SAFETY: Querying thread DPI awareness and enumerating connected display monitors.
+    // SAFETY:
+    // - 不変条件: 呼び出し元スレッドの DPI 認識コンテキストを照会するのみで、ポインタ逆参照や所有権移動を行わない。
+    // - 検証計画: Win32 FFI（`user32`、`shcore`）のため Miri は非適用。代替検証として `config.rs` の単体テスト群と Windows CI 実行で境界条件を確認する。
     let is_dpi_unaware = unsafe {
         let ctx = GetThreadDpiAwarenessContext();
         GetAwarenessFromDpiAwarenessContext(ctx) == DPI_AWARENESS_UNAWARE
@@ -390,13 +402,15 @@ pub fn connected_monitor_work_areas() -> Vec<LogicalRect> {
         is_dpi_unaware,
         rects: Vec::new(),
     };
-    // SAFETY: `state` outlives the synchronous `EnumDisplayMonitors` call.
+    // SAFETY:
+    // - 不変条件: `state` は同期実行される `EnumDisplayMonitors` の完了までスタック上で生存し、`enum_proc` からのみ排他参照される。
+    // - 検証計画: Win32 FFI（`user32`、`shcore`）のため Miri は非適用。代替検証として `config.rs` の単体テスト群と Windows CI 実行で境界条件を確認する。
     unsafe {
         let _ = EnumDisplayMonitors(
             std::ptr::null_mut(),
             std::ptr::null(),
             enum_proc,
-            (&mut state as *mut EnumState) as Lparam,
+            (&raw mut state) as Lparam,
         );
     }
     state.rects
@@ -451,8 +465,10 @@ pub fn load_config_from_path(path: &Path) -> ConfigLoadResult {
         }
     };
 
-    if let Some(version) = value.get("schema_version").and_then(|v| v.as_u64())
-        && version > CURRENT_SCHEMA_VERSION as u64
+    if let Some(version) = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        && version > u64::from(CURRENT_SCHEMA_VERSION)
     {
         return ConfigLoadResult {
             config: AppConfig::default(),
@@ -564,6 +580,7 @@ pub fn save_config_to_path(
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -602,7 +619,7 @@ mod tests {
         // Verify atomic write left no `.tmp.` artifacts behind.
         let entries: Vec<String> = fs::read_dir(cfg_path.parent().unwrap())
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);

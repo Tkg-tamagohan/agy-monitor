@@ -43,7 +43,7 @@
 
 - **ライブ読み取り向けの寛容パース**：`crates/agy-core/src/analyzer.rs` の途中切れ JSONL や lossy UTF-8 スキップ、`crates/agy-core/src/proto.rs` の部分 `ProtoMap` 返却は書き込み中ファイルを読むための仕様とする。
 - **オフライン固定と Windows 主対象設計**：`crates/agy-core/src/models.rs` のハードコード済みモデル表、`crates/agy-gui/src/main.rs` の `windows_subsystem`、`crates/agy-gui/src/fonts.rs` の `%WINDIR%\Fonts` 参照、`.github/workflows/ci.yml` の `rust-windows` 限定は意図的な設計とする。
-- **GUI とテストの既知制約**：`crates/agy-gui/src/app.rs` の 200 行表示上限やプロット操作無効化、`MainTab::UsagePhase2` の遅延初期化、`crates/agy-gui/src/usage_view.rs` でプロジェクト絞り込みをプロジェクト別テーブルへ限定する仕様、既存の `#[allow(clippy::too_many_arguments)]`、OS スレッド起動の `.expect()` は意図的な設計とする。
+- **GUI とテストの既知制約**：`crates/agy-gui/src/app.rs` の 200 行表示上限やプロット操作無効化、`MainTab::UsagePhase2` の遅延初期化、`crates/agy-gui/src/usage_view.rs` でプロジェクト絞り込みをプロジェクト別テーブルへ限定する仕様、既存の `#[expect(clippy::too_many_arguments, reason = "...")]` は意図的な設計とする。
 <!-- 今後の意図的な設計例外はここへ 1 行ずつ追記する -->
 
 ## 指摘の書き方（トリアージ向け）

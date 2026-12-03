@@ -122,6 +122,7 @@ fn load_first_available_font() -> Option<(PathBuf, Vec<u8>, &'static FontCandida
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
 
