@@ -12,8 +12,8 @@ use crate::analyzer::{
     ConversationAnalysis, CustomizationBreakdown, analyze_conversation_with_meta_and_customizations,
 };
 use crate::customizations::{
-    CustomizationInventory, scan_customizations_cancellable,
-    scan_project_customizations_cancellable,
+    CustomizationInventory, resolve_project_root_from_workspace_keys,
+    scan_customizations_cancellable, scan_project_customizations_cancellable,
 };
 use crate::fingerprint::{DbFingerprint, FileStamp, TranscriptFingerprint};
 use crate::models::detect_conversation_model_label_from_db;
@@ -52,6 +52,7 @@ pub enum MonitorCommand {
 pub struct MonitorSnapshot {
     pub index: SessionIndex,
     pub selected_id: Option<String>,
+    pub selected_project_root: Option<PathBuf>,
     pub analysis: Option<ConversationAnalysis>,
     pub follow_latest: bool,
     pub paused: bool,
@@ -74,6 +75,7 @@ impl Default for MonitorSnapshot {
         Self {
             index: SessionIndex::default(),
             selected_id: None,
+            selected_project_root: None,
             analysis: None,
             follow_latest: true,
             paused: false,
@@ -621,11 +623,6 @@ fn dispatch_project_customizations_refresh(
     }
     if let Ok(mut guard) = snapshot.lock() {
         guard.project_customizations_loading = true;
-        guard.project_customizations_root = if root.as_os_str().is_empty() {
-            None
-        } else {
-            Some(root.clone())
-        };
     }
     if let Some(cb) = notify {
         cb();
@@ -769,12 +766,12 @@ fn run_phase2_worker(
                 if let Ok(mut guard) = snapshot.lock() {
                     if let Some(inv_val) = inv {
                         guard.project_customizations = Some(inv_val);
+                        guard.project_customizations_root = if root.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(root)
+                        };
                     }
-                    guard.project_customizations_root = if root.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(root)
-                    };
                     guard.project_customizations_loading = false;
                 }
                 if let Some(cb) = &notify {
@@ -1173,6 +1170,10 @@ fn perform_poll(
 
     let db_busy = index.db_busy || analysis_db_busy;
     let now = Utc::now();
+    let selected_project_root = selected_id
+        .as_deref()
+        .and_then(|id| index.by_id.get(id))
+        .and_then(|s| resolve_project_root_from_workspace_keys(&s.workspace_keys));
 
     if let Ok(mut guard) = latest_index.lock() {
         *guard = Some(index.clone());
@@ -1180,6 +1181,7 @@ fn perform_poll(
     if let Ok(mut guard) = snapshot.lock() {
         guard.index = index.clone();
         guard.selected_id = selected_id.clone();
+        guard.selected_project_root = selected_project_root;
         guard.analysis = cached_analysis.clone();
         guard.follow_latest = *follow_latest;
         guard.paused = paused;

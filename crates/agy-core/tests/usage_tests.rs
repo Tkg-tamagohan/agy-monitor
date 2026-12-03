@@ -1291,3 +1291,152 @@ fn usage_12_monitor_refresh_project_customizations_opt_in_and_isolated() {
     assert!(empty_inv.items.is_empty());
     assert!(!empty_inv.scan_warnings.is_empty());
 }
+
+#[test]
+fn usage_13_project_scan_transition_preserves_root_result_pair_and_snapshot_resolves_root() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle};
+    use agy_core::paths::GeminiPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let app_dir = gemini.join("antigravity");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let project_a = tmp.path().join("project-a");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::write(project_a.join("AGENTS.md"), b"# Project A rules").unwrap();
+
+    let project_b = tmp.path().join("project-b");
+    let b_rules = project_b.join(".agent").join("rules");
+    std::fs::create_dir_all(&b_rules).unwrap();
+    for i in 0..40 {
+        std::fs::write(b_rules.join(format!("b_{i:02}.md")), b"# Project B rule").unwrap();
+    }
+
+    // Seed a session whose workspace_uris points to project_a so the poller resolves selected_project_root.
+    let conv_id = "30000000-0000-0000-0000-000000000001";
+    write_transcript(&app_dir, conv_id, &[planner_step(0, 1000, 500, 100)]);
+    let sum_db = app_dir.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&sum_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+    let uri = format!(
+        "file:///{}",
+        project_a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let uris_json = serde_json::to_string(&vec![uri]).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Project A Session', '', ?2, '', '', '', 0, '2026-11-20 10:00:00+00:00')",
+        rusqlite::params![conv_id, uris_json],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (notify_tx, notify_rx) = mpsc::channel::<()>();
+    let observed_mismatch = Arc::new(Mutex::new(None::<String>));
+    let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
+    cfg.poll_interval = Duration::from_secs(60);
+    cfg.notify = Some(Arc::new(move || {
+        let _ = notify_tx.send(());
+    }));
+
+    let handle = MonitorHandle::start(cfg);
+
+    // 1. Verify poller resolves selected_project_root off the UI thread.
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    let init_snap = loop {
+        let s = handle.snapshot();
+        if s.selected_id.as_deref() == Some(conv_id) {
+            break s;
+        }
+        assert!(
+            Instant::now() < init_deadline,
+            "timed out waiting for initial session selection"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(50));
+    };
+    let resolved_root = init_snap
+        .selected_project_root
+        .expect("selected_project_root must be resolved by monitor poller");
+    assert_eq!(
+        resolved_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase(),
+        project_a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase()
+    );
+
+    // 2. Scan project A and wait until completed.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(
+        project_a.clone(),
+    ));
+    let a_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = handle.snapshot();
+        if s.project_customizations_root.as_ref() == Some(&project_a)
+            && !s.project_customizations_loading
+        {
+            let inv = s.project_customizations.as_ref().unwrap();
+            assert!(inv.items.iter().all(|i| i.path.starts_with(&project_a)));
+            break;
+        }
+        assert!(
+            Instant::now() < a_deadline,
+            "timed out waiting for project A scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(20));
+    }
+
+    // 3. Start scanning project B and assert that during every notification (including while loading),
+    //    project_customizations_root and project_customizations always belong to the same project.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(
+        project_b.clone(),
+    ));
+    let b_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = handle.snapshot();
+        if let (Some(root), Some(inv)) = (&s.project_customizations_root, &s.project_customizations)
+            && let Some(bad) = inv.items.iter().find(|i| !i.path.starts_with(root))
+        {
+            *observed_mismatch.lock().unwrap() = Some(format!(
+                "mismatched pair: root={} item={}",
+                root.display(),
+                bad.path.display()
+            ));
+        }
+        if s.project_customizations_root.as_ref() == Some(&project_b)
+            && !s.project_customizations_loading
+        {
+            let inv = s.project_customizations.as_ref().unwrap();
+            assert_eq!(inv.items.len(), 40);
+            break;
+        }
+        assert!(
+            Instant::now() < b_deadline,
+            "timed out waiting for project B scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(10));
+    }
+    assert_eq!(*observed_mismatch.lock().unwrap(), None);
+}

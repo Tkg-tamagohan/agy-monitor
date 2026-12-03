@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agy_core::analyzer::{ConversationAnalysis, StepSummary, detect_cache_hit_drops};
-use agy_core::customizations::resolve_project_root_from_workspace_keys;
 use agy_core::models::format_model_short_label;
 use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle, MonitorSnapshot};
 use agy_core::paths::GeminiPaths;
@@ -494,13 +493,8 @@ impl AgyMonitorApp {
                     self.monitor.send(MonitorCommand::RefreshCustomizations);
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let selected_project_root = snap
-                        .selected_id
-                        .as_deref()
-                        .and_then(|id| snap.index.by_id.get(id))
-                        .and_then(|s| resolve_project_root_from_workspace_keys(&s.workspace_keys));
                     let project_ctx = ProjectScanContext {
-                        selected_project_root: selected_project_root.as_deref(),
+                        selected_project_root: snap.selected_project_root.as_deref(),
                         project_customizations: snap.project_customizations.as_ref(),
                         project_customizations_root: snap.project_customizations_root.as_deref(),
                         project_customizations_loading: snap.project_customizations_loading,
@@ -2417,6 +2411,7 @@ mod tests {
         MonitorSnapshot {
             index,
             selected_id: Some(conv_id),
+            selected_project_root: None,
             analysis: Some(analysis),
             follow_latest: true,
             paused: false,

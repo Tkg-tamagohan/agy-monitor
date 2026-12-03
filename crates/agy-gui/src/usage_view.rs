@@ -281,6 +281,7 @@ fn render_usage_stats_view(
                 state.custom_range_active = false;
                 state.custom_range_error = None;
                 state.selected_period = period;
+                state.drilldown = None;
                 actions.refresh_usage = Some(period);
             }
         }
@@ -313,6 +314,7 @@ fn render_usage_stats_view(
                         state.custom_range_error = None;
                         let period = UsagePeriod::CustomRange { start, end };
                         state.selected_period = period;
+                        state.drilldown = None;
                         actions.refresh_usage = Some(period);
                     }
                     Err(err) => {
@@ -369,6 +371,7 @@ fn render_usage_stats_view(
                         state.custom_range_error = None;
                         let period = UsagePeriod::CustomRange { start, end };
                         state.selected_period = period;
+                        state.drilldown = None;
                         actions.refresh_usage = Some(period);
                     }
                     Err(err) => {
@@ -1134,6 +1137,11 @@ fn render_heavy_tools_table(
                 .color(palette.text_muted),
             );
         }
+        ui.label(
+            egui::RichText::new("※各セッション上位 15 呼び出しを集約")
+                .small()
+                .color(palette.text_muted),
+        );
     });
 
     if heavy_tools.is_empty() {
