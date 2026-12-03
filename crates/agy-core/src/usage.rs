@@ -17,6 +17,10 @@ pub enum UsagePeriod {
     Last7Days,
     Last30Days,
     AllTime,
+    CustomRange {
+        start: NaiveDate,
+        end: NaiveDate,
+    },
 }
 
 impl UsagePeriod {
@@ -26,8 +30,34 @@ impl UsagePeriod {
             UsagePeriod::Last7Days => "7日間",
             UsagePeriod::Last30Days => "30日間",
             UsagePeriod::AllTime => "全期間",
+            UsagePeriod::CustomRange { .. } => "任意範囲",
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AggregatedToolUsage {
+    pub tool_name: String,
+    pub call_count: usize,
+    pub session_count: usize,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSessionRow {
+    pub conversation_id: String,
+    pub title: String,
+    pub date_ymd: String,
+    pub effective_mtime_ms: i64,
+    pub model_key: String,
+    pub model_label: String,
+    pub project_key: String,
+    pub project_label: String,
+    pub surface_label: String,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub compaction_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -66,7 +96,16 @@ pub struct UsageReport {
     pub by_model: Vec<UsageBreakdownRow>,
     pub by_project: Vec<UsageBreakdownRow>,
     pub by_surface: Vec<UsageBreakdownRow>,
+    pub heavy_tools: Vec<AggregatedToolUsage>,
+    pub sessions: Vec<UsageSessionRow>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionToolSummary {
+    tool_name: String,
+    call_count: usize,
+    total_tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +117,7 @@ struct SessionUsageMetrics {
     model_key: String,
     model_label: String,
     last_step_ms: Option<i64>,
+    tools: Vec<SessionToolSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +206,8 @@ pub fn aggregate_usage_at(
     let mut model_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
     let mut project_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
     let mut surface_map: HashMap<String, UsageBreakdownRow> = HashMap::new();
+    let mut tool_map: HashMap<String, AggregatedToolUsage> = HashMap::new();
+    let mut sessions: Vec<UsageSessionRow> = Vec::new();
 
     for (summary, session_date) in candidates.into_iter().take(max_sessions) {
         if cancel.load(Ordering::Relaxed) {
@@ -185,12 +227,14 @@ pub fn aggregate_usage_at(
 
         let effective_date =
             session_date.or_else(|| metrics.last_step_ms.and_then(local_date_from_ms));
-        if let Some(date) = effective_date {
-            let date_ymd = date.format("%Y-%m-%d").to_string();
+        let date_ymd = effective_date
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        if !date_ymd.is_empty() {
             let day = daily_map
                 .entry(date_ymd.clone())
                 .or_insert_with(|| DailyUsagePoint {
-                    date_ymd,
+                    date_ymd: date_ymd.clone(),
                     ..Default::default()
                 });
             day.session_count += 1;
@@ -214,6 +258,43 @@ pub fn aggregate_usage_at(
 
         let surface_label = summary.surface.label();
         add_breakdown(&mut surface_map, surface_label, surface_label, &metrics);
+
+        for tool in &metrics.tools {
+            let entry =
+                tool_map
+                    .entry(tool.tool_name.clone())
+                    .or_insert_with(|| AggregatedToolUsage {
+                        tool_name: tool.tool_name.clone(),
+                        ..Default::default()
+                    });
+            entry.call_count = entry.call_count.saturating_add(tool.call_count);
+            entry.session_count = entry.session_count.saturating_add(1);
+            entry.total_tokens = entry.total_tokens.saturating_add(tool.total_tokens);
+        }
+
+        let title = if !summary.display_title.trim().is_empty() {
+            summary.display_title.clone()
+        } else if !summary.title.trim().is_empty() {
+            summary.title.clone()
+        } else {
+            summary.conversation_id.clone()
+        };
+
+        sessions.push(UsageSessionRow {
+            conversation_id: summary.conversation_id.clone(),
+            title,
+            date_ymd,
+            effective_mtime_ms: summary.effective_mtime_ms,
+            model_key: metrics.model_key,
+            model_label: metrics.model_label,
+            project_key,
+            project_label,
+            surface_label: surface_label.to_string(),
+            input_tokens: metrics.input_tokens,
+            cached_tokens: metrics.cached_tokens,
+            output_tokens: metrics.output_tokens,
+            compaction_count: metrics.compaction_count,
+        });
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -238,6 +319,14 @@ pub fn aggregate_usage_at(
     let mut by_surface: Vec<UsageBreakdownRow> = surface_map.into_values().collect();
     sort_breakdown(&mut by_surface);
 
+    let mut heavy_tools: Vec<AggregatedToolUsage> = tool_map.into_values().collect();
+    heavy_tools.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.call_count.cmp(&a.call_count))
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+    });
+
     Some(UsageReport {
         period,
         total_sessions,
@@ -252,6 +341,8 @@ pub fn aggregate_usage_at(
         by_model,
         by_project,
         by_surface,
+        heavy_tools,
+        sessions,
         truncated,
     })
 }
@@ -284,6 +375,15 @@ fn session_in_period(
             };
             let start = today.checked_sub_days(Days::new(29)).unwrap_or(today);
             date >= start && date <= today
+        }
+        UsagePeriod::CustomRange { start, end } => {
+            if start > end {
+                return false;
+            }
+            let Some(date) = session_date else {
+                return false;
+            };
+            date >= start && date <= end
         }
     }
 }
@@ -345,6 +445,34 @@ fn load_or_analyze_session(
         .map(parse_datetime_ms)
         .filter(|&ms| ms > 0);
 
+    let mut per_tool: HashMap<String, (usize, u64)> = HashMap::new();
+    for call in &analysis.heavy_tool_calls {
+        let name = call.tool_name.trim();
+        let key = if name.is_empty() {
+            "unknown_tool".to_string()
+        } else {
+            name.to_string()
+        };
+        let entry = per_tool.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(call.tokens);
+    }
+    let mut tools: Vec<SessionToolSummary> = per_tool
+        .into_iter()
+        .map(
+            |(tool_name, (call_count, total_tokens))| SessionToolSummary {
+                tool_name,
+                call_count,
+                total_tokens,
+            },
+        )
+        .collect();
+    tools.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+    });
+
     let metrics = SessionUsageMetrics {
         input_tokens: analysis.cache.cumulative_input_tokens,
         cached_tokens: analysis.cache.cumulative_cached_tokens,
@@ -353,6 +481,7 @@ fn load_or_analyze_session(
         model_key,
         model_label,
         last_step_ms,
+        tools,
     };
 
     if !analysis.db_busy {

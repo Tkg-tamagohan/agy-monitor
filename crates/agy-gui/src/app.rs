@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agy_core::analyzer::{ConversationAnalysis, StepSummary, detect_cache_hit_drops};
+use agy_core::customizations::resolve_project_root_from_workspace_keys;
 use agy_core::models::format_model_short_label;
 use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle, MonitorSnapshot};
 use agy_core::paths::GeminiPaths;
@@ -19,7 +20,7 @@ use crate::config::{
 };
 use crate::fonts::install_japanese_fonts;
 use crate::theme::{Palette, ThemeMode, apply_theme};
-use crate::usage_view::{UsageViewState, render_usage_phase2};
+use crate::usage_view::{ProjectScanContext, UsageViewState, render_usage_phase2_with_project};
 
 pub(crate) const COMPACT_SIZE: egui::Vec2 = egui::vec2(380.0, 170.0);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -493,13 +494,25 @@ impl AgyMonitorApp {
                     self.monitor.send(MonitorCommand::RefreshCustomizations);
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let actions = render_usage_phase2(
+                    let selected_project_root = snap
+                        .selected_id
+                        .as_deref()
+                        .and_then(|id| snap.index.by_id.get(id))
+                        .and_then(|s| resolve_project_root_from_workspace_keys(&s.workspace_keys));
+                    let project_ctx = ProjectScanContext {
+                        selected_project_root: selected_project_root.as_deref(),
+                        project_customizations: snap.project_customizations.as_ref(),
+                        project_customizations_root: snap.project_customizations_root.as_deref(),
+                        project_customizations_loading: snap.project_customizations_loading,
+                    };
+                    let actions = render_usage_phase2_with_project(
                         ui,
                         &mut self.usage_view_state,
                         snap.usage_report.as_ref(),
                         snap.usage_loading,
                         snap.customizations.as_ref(),
                         snap.customizations_loading,
+                        project_ctx,
                         &palette,
                     );
                     if let Some(period) = actions.refresh_usage {
@@ -507,6 +520,15 @@ impl AgyMonitorApp {
                     }
                     if actions.refresh_customizations {
                         self.monitor.send(MonitorCommand::RefreshCustomizations);
+                    }
+                    if let Some(root) = actions.refresh_project_customizations {
+                        self.monitor
+                            .send(MonitorCommand::RefreshProjectCustomizations(root));
+                    }
+                    if let Some(conv_id) = actions.select_conversation {
+                        self.main_tab = MainTab::Realtime;
+                        self.monitor
+                            .send(MonitorCommand::SelectConversation(Some(conv_id)));
                     }
                 });
             }
@@ -2407,6 +2429,9 @@ mod tests {
             usage_loading: false,
             customizations: None,
             customizations_loading: false,
+            project_customizations: None,
+            project_customizations_root: None,
+            project_customizations_loading: false,
         }
     }
 
