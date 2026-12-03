@@ -1,0 +1,323 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty for dry-run build only."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight & text hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.meta.outputs.source_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      asset_version: ${{ steps.meta.outputs.asset_version }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata and validate version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          source_sha = os.environ.get("GITHUB_SHA_VAL", "")
+
+          if event == "push":
+              release_tag = ref_name
+              should_publish = True
+          elif event == "workflow_dispatch":
+              if input_tag:
+                  release_tag = input_tag
+                  should_publish = True
+              else:
+                  release_tag = ""
+                  should_publish = False
+          else:
+              print(f"Unsupported event: {event}", file=sys.stderr)
+              sys.exit(1)
+
+          if should_publish:
+              if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$", release_tag):
+                  print(f"Invalid release tag format: {release_tag}", file=sys.stderr)
+                  sys.exit(1)
+              tag_sha = subprocess.run(
+                  ["git", "rev-list", "-n", "1", f"refs/tags/{release_tag}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if tag_sha.returncode != 0 or not tag_sha.stdout.strip():
+                  print(f"Tag refs/tags/{release_tag} not found in git repository", file=sys.stderr)
+                  sys.exit(1)
+              resolved_sha = tag_sha.stdout.strip()
+              if event == "push" and resolved_sha != source_sha:
+                  print(
+                      f"Tag {release_tag} commit ({resolved_sha}) != GITHUB_SHA ({source_sha})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              source_sha = resolved_sha
+              subprocess.run(
+                  ["git", "checkout", "--detach", source_sha],
+                  check=True,
+              )
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              print("Failed to read [workspace.package].version from Cargo.toml", file=sys.stderr)
+              sys.exit(1)
+          cargo_version = m.group(1)
+
+          if should_publish:
+              expected_tag = f"v{cargo_version}"
+              if release_tag != expected_tag:
+                  print(
+                      f"Release tag ({release_tag}) does not match Cargo.toml workspace version ({expected_tag})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          else:
+              short_sha = source_sha[:7] if source_sha else "local"
+              release_tag = f"v{cargo_version}-dryrun-{short_sha}"
+
+          asset_version = release_tag.lstrip("v")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"source_sha={source_sha}\n")
+              f.write(f"release_tag={release_tag}\n")
+              f.write(f"asset_version={asset_version}\n")
+              f.write(f"should_publish={'true' if should_publish else 'false'}\n")
+          print(
+              f"source_sha={source_sha} release_tag={release_tag} "
+              f"asset_version={asset_version} should_publish={should_publish}"
+          )
+          PY
+
+      - name: Check UTF-8, replacement chars, and conflict markers
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          CONFLICT_EDGE_RE = re.compile(r"^(<<<<<<<|>>>>>>>)")
+          CONFLICT_DIVIDER_RE = re.compile(r"^=======$")
+          BINARY_EXTS = {
+              ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+              ".zip", ".gz", ".tar", ".7z", ".exe", ".dll", ".so", ".dylib",
+              ".bin", ".woff", ".woff2", ".ttf", ".ttc", ".otf",
+          }
+          STRICT_TEXT_EXTS = {
+              ".rs", ".toml", ".md", ".yml", ".yaml", ".json", ".txt", ".py", ".sh", ".ps1", ".lock", ".html", ".htm"
+          }
+          STRICT_TEXT_NAMES = {
+              "license",
+              ".gitignore",
+              ".gitattributes",
+              ".editorconfig",
+          }
+
+          def is_strict_text(p: pathlib.Path) -> bool:
+              name = p.name.lower()
+              suffix = p.suffix.lower()
+              if suffix in BINARY_EXTS:
+                  return False
+              return (
+                  suffix in STRICT_TEXT_EXTS
+                  or name in STRICT_TEXT_NAMES
+                  or name.startswith("license.")
+                  or name.startswith("license-")
+              )
+
+          proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+          paths = [p.decode("utf-8") for p in proc.stdout.split(b"\x00") if p]
+
+          errors: list[str] = []
+          for rel in paths:
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  if is_strict_text(p):
+                      errors.append(f"{rel}: NUL byte in text file")
+                  continue
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError as exc:
+                  if is_strict_text(p):
+                      errors.append(f"{rel}: invalid UTF-8 ({exc})")
+                  continue
+              is_md = p.suffix.lower() == ".md"
+              for idx, line in enumerate(text.splitlines(), start=1):
+                  if "\ufffd" in line:
+                      errors.append(f"{rel}:{idx}: contains U+FFFD replacement char")
+                  if CONFLICT_EDGE_RE.match(line) or (not is_md and CONFLICT_DIVIDER_RE.match(line)):
+                      errors.append(f"{rel}:{idx}: contains merge conflict marker")
+
+          if errors:
+              for e in errors:
+                  print(e, file=sys.stderr)
+              sys.exit(1)
+          print(f"Checked {len(paths)} tracked files cleanly.")
+          PY
+
+  build-windows:
+    name: Build & package (Windows x86_64)
+    needs: [preflight]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked -p agy-gui --bin agy-monitor
+
+      - name: Package zip and generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          ASSET_VERSION: ${{ needs.preflight.outputs.asset_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distDir = "dist"
+          $stageDir = Join-Path $distDir "stage"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $exePath = "target/release/agy-monitor.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Release binary not found: $exePath"
+          }
+
+          Copy-Item $exePath -Destination (Join-Path $stageDir "agy-monitor.exe")
+          Copy-Item "README.md" -Destination (Join-Path $stageDir "README.md")
+
+          $zipName = "agy-monitor-v$($env:ASSET_VERSION)-x86_64-pc-windows-msvc.zip"
+          $zipPath = Join-Path $distDir $zipName
+          if (Test-Path $zipPath) {
+            Remove-Item -Force $zipPath
+          }
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", $utf8NoBom)
+
+          Remove-Item -Recurse -Force $stageDir
+          Get-ChildItem $distDir | Format-Table Name, Length
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/agy-monitor-v*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [preflight, build-windows]
+    if: ${{ needs.preflight.outputs.should_publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist
+
+      - name: Verify release bundle and checksums
+        shell: bash
+        env:
+          ASSET_VERSION: ${{ needs.preflight.outputs.asset_version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          EXPECTED_ZIP="agy-monitor-v${ASSET_VERSION}-x86_64-pc-windows-msvc.zip"
+          test -f "$EXPECTED_ZIP"
+          test -f "SHA256SUMS.txt"
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create draft release, upload assets, and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          ASSET_VERSION: ${{ needs.preflight.outputs.asset_version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          ZIP_FILE="dist/agy-monitor-v${ASSET_VERSION}-x86_64-pc-windows-msvc.zip"
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --draft \
+            --generate-notes \
+            --title "agy-monitor $RELEASE_TAG"
+          gh release upload "$RELEASE_TAG" "$ZIP_FILE" "dist/SHA256SUMS.txt"
+          gh release edit "$RELEASE_TAG" --draft=false

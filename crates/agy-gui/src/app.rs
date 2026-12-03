@@ -4,10 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agy_core::analyzer::{ConversationAnalysis, StepSummary, detect_cache_hit_drops};
+use agy_core::export::{
+    default_export_dir, format_session_summary_json, format_session_summary_markdown,
+    format_usage_report_csv, format_usage_report_markdown, write_export_file,
+};
 use agy_core::models::format_model_short_label;
 use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle, MonitorSnapshot};
 use agy_core::paths::{GeminiPaths, Surface};
-use agy_core::sessions::SessionSummary;
+use agy_core::sessions::{SessionSummary, short_id};
+use agy_core::usage::UsageReport;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use eframe::egui;
 use egui_plot::{Corner, HLine, Legend, Line, Plot, PlotPoints, Points, VLine};
@@ -20,12 +25,21 @@ use crate::config::{
 };
 use crate::fonts::install_japanese_fonts;
 use crate::theme::{Palette, ThemeMode, apply_theme};
-use crate::usage_view::{ProjectScanContext, UsageViewState, render_usage_phase2_with_project};
+use crate::usage_view::{
+    ProjectScanContext, UsageExportAction, UsageViewState, render_usage_phase2_with_project,
+};
 
 pub(crate) const COMPACT_SIZE: egui::Vec2 = egui::vec2(380.0, 170.0);
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const EXPORT_NOTICE_DURATION: Duration = Duration::from_secs(6);
 const ALERT_RECOVERY_HYSTERESIS_PCT: f64 = 5.0;
 const SIDEBAR_SEARCH_ID: &str = "sidebar_search_input";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CliRuntimeOverrides {
+    pub compact_mode: bool,
+    pub always_on_top: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) enum AlertLevel {
@@ -241,6 +255,10 @@ pub struct AgyMonitorApp {
     theme_mode: ThemeMode,
     always_on_top: bool,
     compact_mode: bool,
+    persisted_always_on_top: bool,
+    persisted_compact_mode: bool,
+    cli_always_on_top_override: bool,
+    cli_compact_override: bool,
     saved_normal_size: egui::Vec2,
     saved_normal_pos: Option<egui::Pos2>,
     sidebar_width: f32,
@@ -260,16 +278,19 @@ pub struct AgyMonitorApp {
     focus_sidebar_search: bool,
     expanded_roots: HashSet<String>,
     copied_until: Option<Instant>,
+    export_dir_override: Option<PathBuf>,
+    export_notice: Option<(String, bool, Instant)>,
     usage_view_state: UsageViewState,
     phase2_initialized: bool,
 }
 
 impl AgyMonitorApp {
-    pub fn new(
+    pub fn new_with_overrides(
         cc: &eframe::CreationContext<'_>,
         paths: GeminiPaths,
         config_path: Option<PathBuf>,
         loaded: ConfigLoadResult,
+        overrides: CliRuntimeOverrides,
     ) -> Self {
         install_japanese_fonts(&cc.egui_ctx);
         let mut app_cfg = loaded.config;
@@ -286,6 +307,11 @@ impl AgyMonitorApp {
         }));
         let monitor = MonitorHandle::start(monitor_cfg);
 
+        let persisted_always_on_top = app_cfg.always_on_top;
+        let persisted_compact_mode = app_cfg.compact_mode;
+        let runtime_always_on_top = persisted_always_on_top || overrides.always_on_top;
+        let runtime_compact_mode = persisted_compact_mode || overrides.compact_mode;
+
         Self {
             monitor,
             main_tab: MainTab::Realtime,
@@ -296,8 +322,12 @@ impl AgyMonitorApp {
             selected_step: None,
             step_preview_open: true,
             theme_mode,
-            always_on_top: app_cfg.always_on_top,
-            compact_mode: app_cfg.compact_mode,
+            always_on_top: runtime_always_on_top,
+            compact_mode: runtime_compact_mode,
+            persisted_always_on_top,
+            persisted_compact_mode,
+            cli_always_on_top_override: overrides.always_on_top,
+            cli_compact_override: overrides.compact_mode,
             saved_normal_size: egui::vec2(
                 app_cfg.normal_window_size[0],
                 app_cfg.normal_window_size[1],
@@ -320,6 +350,8 @@ impl AgyMonitorApp {
             focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
+            export_dir_override: None,
+            export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
         }
@@ -329,8 +361,16 @@ impl AgyMonitorApp {
         let mut cfg = AppConfig {
             schema_version: crate::config::CURRENT_SCHEMA_VERSION,
             theme_mode: self.theme_mode,
-            always_on_top: self.always_on_top,
-            compact_mode: self.compact_mode,
+            always_on_top: if self.cli_always_on_top_override {
+                self.persisted_always_on_top
+            } else {
+                self.always_on_top
+            },
+            compact_mode: if self.cli_compact_override {
+                self.persisted_compact_mode
+            } else {
+                self.compact_mode
+            },
             normal_window_size: [self.saved_normal_size.x, self.saved_normal_size.y],
             normal_window_pos: self.saved_normal_pos.map(|p| [p.x, p.y]),
             sidebar_width: self.sidebar_width,
@@ -430,6 +470,8 @@ impl AgyMonitorApp {
 
     fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
         self.always_on_top = !self.always_on_top;
+        self.cli_always_on_top_override = false;
+        self.persisted_always_on_top = self.always_on_top;
         let level = if self.always_on_top {
             egui::WindowLevel::AlwaysOnTop
         } else {
@@ -471,7 +513,72 @@ impl AgyMonitorApp {
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.saved_normal_size));
         }
+        self.cli_compact_override = false;
+        self.persisted_compact_mode = self.compact_mode;
         self.mark_config_dirty();
+    }
+
+    fn export_dir(&self) -> PathBuf {
+        self.export_dir_override
+            .clone()
+            .unwrap_or_else(default_export_dir)
+    }
+
+    fn set_export_notice(&mut self, ctx: &egui::Context, message: String, is_error: bool) {
+        self.export_notice = Some((message, is_error, Instant::now() + EXPORT_NOTICE_DURATION));
+        ctx.request_repaint_after(EXPORT_NOTICE_DURATION);
+    }
+
+    fn save_export(&mut self, ctx: &egui::Context, stem: &str, ext: &str, content: &str) {
+        let dir = self.export_dir();
+        match write_export_file(&dir, stem, ext, content, Some(&self.gemini_root)) {
+            Ok(saved_path) => {
+                self.set_export_notice(
+                    ctx,
+                    format!("保存しました: {}", saved_path.display()),
+                    false,
+                );
+            }
+            Err(err) => {
+                self.set_export_notice(ctx, err.to_string(), true);
+            }
+        }
+    }
+
+    fn handle_usage_export(
+        &mut self,
+        ctx: &egui::Context,
+        action: UsageExportAction,
+        report: &UsageReport,
+    ) {
+        match action {
+            UsageExportAction::CopyCsv => {
+                let csv = format_usage_report_csv(report);
+                ctx.copy_text(csv);
+                self.set_export_notice(
+                    ctx,
+                    "期間統計テーブル (CSV) をクリップボードへコピーしました".to_string(),
+                    false,
+                );
+            }
+            UsageExportAction::SaveCsv => {
+                let csv = format_usage_report_csv(report);
+                self.save_export(ctx, "usage_report", "csv", &csv);
+            }
+            UsageExportAction::CopyMarkdown => {
+                let md = format_usage_report_markdown(report);
+                ctx.copy_text(md);
+                self.set_export_notice(
+                    ctx,
+                    "期間統計レポート (Markdown) をクリップボードへコピーしました".to_string(),
+                    false,
+                );
+            }
+            UsageExportAction::SaveMarkdown => {
+                let md = format_usage_report_markdown(report);
+                self.save_export(ctx, "usage_report", "md", &md);
+            }
+        }
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -883,6 +990,11 @@ impl AgyMonitorApp {
                     if actions.refresh_customizations {
                         self.monitor.send(MonitorCommand::RefreshCustomizations);
                     }
+                    if let Some(export_action) = actions.export_action
+                        && let Some(report) = snap.usage_report.as_ref()
+                    {
+                        self.handle_usage_export(&ctx, export_action, report);
+                    }
                     if let Some(root) = actions.refresh_project_customizations {
                         self.monitor
                             .send(MonitorCommand::RefreshProjectCustomizations(root));
@@ -1133,6 +1245,24 @@ impl AgyMonitorApp {
                     }
                 });
             });
+            if let Some((msg, is_error, expires_at)) = self.export_notice.clone() {
+                if expires_at > Instant::now() {
+                    let mut dismiss = false;
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let color = if is_error { palette.danger } else { palette.ok };
+                        ui.label(egui::RichText::new(&msg).small().color(color));
+                        if ui.small_button("×").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                    if dismiss {
+                        self.export_notice = None;
+                    }
+                } else {
+                    self.export_notice = None;
+                }
+            }
             ui.add_space(2.0);
         });
     }
@@ -1654,6 +1784,63 @@ impl AgyMonitorApp {
                 ctx.copy_text(analysis.conversation_id.clone());
                 self.copied_until = Some(Instant::now() + Duration::from_secs(2));
                 ctx.request_repaint_after(Duration::from_secs(2));
+            }
+
+            if ui
+                .small_button("MDコピー")
+                .on_hover_text("セッション診断サマリーを Markdown 形式でコピー")
+                .clicked()
+            {
+                let md = format_session_summary_markdown(analysis, summary);
+                ctx.copy_text(md);
+                self.set_export_notice(
+                    ctx,
+                    "診断サマリー (Markdown) をクリップボードへコピーしました".to_string(),
+                    false,
+                );
+            }
+            if ui
+                .small_button("MD保存")
+                .on_hover_text("セッション診断サマリーを Markdown ファイルへ保存")
+                .clicked()
+            {
+                let md = format_session_summary_markdown(analysis, summary);
+                let stem = format!("session_{}", short_id(&analysis.conversation_id));
+                self.save_export(ctx, &stem, "md", &md);
+            }
+            if ui
+                .small_button("JSONコピー")
+                .on_hover_text("セッション診断サマリーを JSON 形式でコピー")
+                .clicked()
+            {
+                match format_session_summary_json(analysis, summary) {
+                    Ok(json) => {
+                        ctx.copy_text(json);
+                        self.set_export_notice(
+                            ctx,
+                            "診断サマリー (JSON) をクリップボードへコピーしました".to_string(),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_export_notice(ctx, err.to_string(), true);
+                    }
+                }
+            }
+            if ui
+                .small_button("JSON保存")
+                .on_hover_text("セッション診断サマリーを JSON ファイルへ保存")
+                .clicked()
+            {
+                match format_session_summary_json(analysis, summary) {
+                    Ok(json) => {
+                        let stem = format!("session_{}", short_id(&analysis.conversation_id));
+                        self.save_export(ctx, &stem, "json", &json);
+                    }
+                    Err(err) => {
+                        self.set_export_notice(ctx, err.to_string(), true);
+                    }
+                }
             }
 
             let badge_text = if analysis.exact { "実測" } else { "推定" };
@@ -3148,6 +3335,10 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
+            persisted_always_on_top: false,
+            persisted_compact_mode: false,
+            cli_always_on_top_override: false,
+            cli_compact_override: false,
             saved_normal_size: egui::vec2(
                 crate::config::DEFAULT_NORMAL_SIZE[0],
                 crate::config::DEFAULT_NORMAL_SIZE[1],
@@ -3170,6 +3361,8 @@ mod tests {
             focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
+            export_dir_override: None,
+            export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
         };
@@ -4085,6 +4278,10 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
+            persisted_always_on_top: false,
+            persisted_compact_mode: false,
+            cli_always_on_top_override: false,
+            cli_compact_override: false,
             saved_normal_size: egui::vec2(
                 crate::config::DEFAULT_NORMAL_SIZE[0],
                 crate::config::DEFAULT_NORMAL_SIZE[1],
@@ -4107,6 +4304,8 @@ mod tests {
             focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
+            export_dir_override: None,
+            export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
         };
@@ -4770,6 +4969,74 @@ mod tests {
         assert_eq!(e2.attention, Some(egui::UserAttentionType::Informational));
     }
 
+    #[test]
+    fn gui_22_cli_override_does_not_write_back_to_config() {
+        let (_tmp, mut app) = make_test_app();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = cfg_dir.path().join("config.json");
+        app.config_path = Some(cfg_path.clone());
+
+        // Simulate launching with `--compact --always-on-top` when saved config had both false.
+        app.persisted_compact_mode = false;
+        app.persisted_always_on_top = false;
+        app.compact_mode = true;
+        app.always_on_top = true;
+        app.cli_compact_override = true;
+        app.cli_always_on_top_override = true;
+
+        // Changing another setting and flushing config save must NOT write back CLI overrides.
+        app.theme_mode = ThemeMode::Light;
+        app.flush_config_save();
+
+        let reloaded = crate::config::load_config_from_path(&cfg_path);
+        assert_eq!(reloaded.config.theme_mode, ThemeMode::Light);
+        assert!(
+            !reloaded.config.compact_mode,
+            "CLI --compact override must not be written back to config.json"
+        );
+        assert!(
+            !reloaded.config.always_on_top,
+            "CLI --always-on-top override must not be written back to config.json"
+        );
+
+        // Explicit user toggle clears the override and persists the new user choice.
+        let ctx = egui::Context::default();
+        app.toggle_always_on_top(&ctx);
+        assert!(!app.always_on_top);
+        assert!(!app.cli_always_on_top_override);
+        app.toggle_always_on_top(&ctx);
+        assert!(app.always_on_top);
+        app.flush_config_save();
+
+        let reloaded2 = crate::config::load_config_from_path(&cfg_path);
+        assert!(reloaded2.config.always_on_top);
+        assert!(!reloaded2.config.compact_mode);
+    }
+
+    #[test]
+    fn gui_23_export_save_writes_file_and_blocks_gemini_dir() {
+        let (tmp_gemini, mut app) = make_test_app();
+        let ctx = egui::Context::default();
+
+        // 1. Reject saving inside gemini_root.
+        app.export_dir_override = Some(tmp_gemini.path().join("exports"));
+        app.save_export(&ctx, "session_test", "md", "# test");
+        let (msg, is_error, _) = app.export_notice.as_ref().expect("error notice expected");
+        assert!(*is_error);
+        assert!(msg.contains("禁止"));
+
+        // 2. Succeed saving outside gemini_root and display path in notice.
+        let out_dir = tempfile::TempDir::new().unwrap();
+        app.export_dir_override = Some(out_dir.path().to_path_buf());
+        app.save_export(&ctx, "session_test", "md", "# exported");
+        let (msg, is_error, _) = app.export_notice.as_ref().expect("success notice expected");
+        assert!(!*is_error);
+        assert!(msg.starts_with("保存しました: "));
+        let saved_path = PathBuf::from(msg.trim_start_matches("保存しました: "));
+        assert!(saved_path.is_file());
+        assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), "# exported");
+    }
+
     fn wait_for_monitor_state<F>(handle: &MonitorHandle, mut pred: F) -> MonitorSnapshot
     where
         F: FnMut(&MonitorSnapshot) -> bool,
@@ -5291,6 +5558,10 @@ mod tests {
             theme_mode: ThemeMode::Dark,
             always_on_top: false,
             compact_mode: false,
+            persisted_always_on_top: false,
+            persisted_compact_mode: false,
+            cli_always_on_top_override: false,
+            cli_compact_override: false,
             saved_normal_size: egui::vec2(
                 crate::config::DEFAULT_NORMAL_SIZE[0],
                 crate::config::DEFAULT_NORMAL_SIZE[1],
@@ -5313,6 +5584,8 @@ mod tests {
             focus_sidebar_search: false,
             expanded_roots: HashSet::new(),
             copied_until: None,
+            export_dir_override: None,
+            export_notice: None,
             usage_view_state: UsageViewState::default(),
             phase2_initialized: false,
         };

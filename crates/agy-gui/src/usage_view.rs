@@ -101,10 +101,19 @@ impl Default for UsageViewState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageExportAction {
+    CopyCsv,
+    SaveCsv,
+    CopyMarkdown,
+    SaveMarkdown,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UsageViewActions {
     pub refresh_usage: Option<UsagePeriod>,
     pub refresh_customizations: bool,
+    pub export_action: Option<UsageExportAction>,
     pub refresh_project_customizations: Option<PathBuf>,
     pub select_conversation: Option<String>,
 }
@@ -324,6 +333,38 @@ fn render_usage_stats_view(
             } else {
                 actions.refresh_usage = Some(state.selected_period);
             }
+        }
+
+        ui.separator();
+
+        let has_report = usage_report.is_some();
+        if ui
+            .add_enabled(has_report, egui::Button::new("CSVコピー").small())
+            .on_hover_text("期間統計テーブル（日別・モデル別・プロジェクト別・サーフェス別）を CSV 形式でコピー")
+            .clicked()
+        {
+            actions.export_action = Some(UsageExportAction::CopyCsv);
+        }
+        if ui
+            .add_enabled(has_report, egui::Button::new("CSV保存").small())
+            .on_hover_text("期間統計テーブルを CSV ファイルへ保存")
+            .clicked()
+        {
+            actions.export_action = Some(UsageExportAction::SaveCsv);
+        }
+        if ui
+            .add_enabled(has_report, egui::Button::new("MDコピー").small())
+            .on_hover_text("期間統計レポートを Markdown 形式でコピー")
+            .clicked()
+        {
+            actions.export_action = Some(UsageExportAction::CopyMarkdown);
+        }
+        if ui
+            .add_enabled(has_report, egui::Button::new("MD保存").small())
+            .on_hover_text("期間統計レポートを Markdown ファイルへ保存")
+            .clicked()
+        {
+            actions.export_action = Some(UsageExportAction::SaveMarkdown);
         }
 
         if usage_loading {
