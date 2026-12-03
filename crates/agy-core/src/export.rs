@@ -1,4 +1,4 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -497,135 +497,156 @@ pub fn format_session_summary_markdown(
     summary: Option<&SessionSummary>,
 ) -> String {
     let payload = build_session_diagnostic_export(analysis, summary);
-    let mut out = String::new();
+    let mut out = String::with_capacity(
+        2048 + payload.heavy_tool_calls.len() * 96 + payload.spawned_subagents.len() * 96,
+    );
 
     out.push_str("# セッション診断サマリー\n\n");
-    out.push_str(&format!(
-        "- **タイトル**: {}\n",
+    let _ = writeln!(
+        &mut out,
+        "- **タイトル**: {}",
         escape_markdown_cell(&payload.title)
-    ));
-    out.push_str(&format!(
-        "- **セッション ID**: `{}`\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "- **セッション ID**: `{}`",
         payload.conversation_id
-    ));
+    );
     if let Some(surface) = &payload.surface {
-        out.push_str(&format!(
-            "- **Surface**: {}\n",
-            escape_markdown_cell(surface)
-        ));
+        let _ = writeln!(&mut out, "- **Surface**: {}", escape_markdown_cell(surface));
     }
     if let Some(project) = &payload.project_label {
-        out.push_str(&format!(
-            "- **プロジェクト**: {}\n",
+        let _ = writeln!(
+            &mut out,
+            "- **プロジェクト**: {}",
             escape_markdown_cell(project)
-        ));
+        );
     }
-    out.push_str(&format!(
-        "- **モデル**: {} ({})\n",
+    let _ = writeln!(
+        &mut out,
+        "- **モデル**: {} ({})",
         escape_markdown_cell(&payload.model_label),
         if payload.exact { "実測" } else { "推定" }
-    ));
+    );
     if let Some(raw_id) = payload.raw_model_id {
-        out.push_str(&format!("- **未登録モデル ID**: `{raw_id}`\n"));
+        let _ = writeln!(&mut out, "- **未登録モデル ID**: `{raw_id}`");
     }
     if let Some(last_step_at) = &payload.last_step_at {
-        out.push_str(&format!("- **最終ステップ時刻**: `{last_step_at}`\n"));
+        let _ = writeln!(&mut out, "- **最終ステップ時刻**: `{last_step_at}`");
     }
 
     out.push_str("\n## コンテキスト・キャッシュ指標\n\n");
     out.push_str("| 項目 | 値 |\n");
     out.push_str("| --- | ---: |\n");
-    out.push_str(&format!(
-        "| コンテキスト使用量 | {} / {} ({:.1}%) |\n",
+    let _ = writeln!(
+        &mut out,
+        "| コンテキスト使用量 | {} / {} ({:.1}%) |",
         payload.used_tokens, payload.context_limit, payload.used_percent
-    ));
-    out.push_str(&format!("| 残り空き容量 | {} |\n", payload.free_tokens));
-    out.push_str(&format!(
-        "| 上限ソース | {} |\n",
+    );
+    let _ = writeln!(&mut out, "| 残り空き容量 | {} |", payload.free_tokens);
+    let _ = writeln!(
+        &mut out,
+        "| 上限ソース | {} |",
         escape_markdown_cell(&payload.limit_source)
-    ));
-    out.push_str(&format!(
-        "| 直近キャッシュヒット率 | {:.1}% ({} / {}) |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| 直近キャッシュヒット率 | {:.1}% ({} / {}) |",
         payload.cache.cache_hit_ratio * 100.0,
         payload.cache.cached_tokens,
         payload.cache.last_prompt_tokens
-    ));
-    out.push_str(&format!(
-        "| 累計キャッシュヒット率 | {:.1}% ({} / {}) |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| 累計キャッシュヒット率 | {:.1}% ({} / {}) |",
         payload.cache.session_cache_hit_ratio * 100.0,
         payload.cache.cumulative_cached_tokens,
         payload.cache.cumulative_input_tokens
-    ));
-    out.push_str(&format!(
-        "| 累計出力トークン | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| 累計出力トークン | {} |",
         payload.cache.cumulative_output_tokens
-    ));
-    out.push_str(&format!(
-        "| ステップ数 / プランナーターン | {} / {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| ステップ数 / プランナーターン | {} / {} |",
         payload.step_count, payload.planner_turn_count
-    ));
-    out.push_str(&format!(
-        "| ツール呼び出し総数 | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| ツール呼び出し総数 | {} |",
         payload.total_tool_calls
-    ));
-    out.push_str(&format!(
-        "| Compaction 回数 / 削減トークン | {} / {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| Compaction 回数 / 削減トークン | {} / {} |",
         payload.compaction_count, payload.total_saved_tokens
-    ));
+    );
 
     out.push_str("\n## コンテキスト内訳 (tokens)\n\n");
     out.push_str("| バケット | トークン数 |\n");
     out.push_str("| --- | ---: |\n");
-    out.push_str(&format!(
-        "| ユーザー発言 | {} |\n",
+    let _ = writeln!(
+        &mut out,
+        "| ユーザー発言 | {} |",
         payload.buckets.user_messages
-    ));
-    out.push_str(&format!(
-        "| エージェント応答 | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| エージェント応答 | {} |",
         payload.buckets.agent_replies
-    ));
-    out.push_str(&format!(
-        "| 思考 (Thinking) | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| 思考 (Thinking) | {} |",
         payload.buckets.agent_thinking
-    ));
-    out.push_str(&format!(
-        "| ツール引数 | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| ツール引数 | {} |",
         payload.buckets.tool_call_args
-    ));
-    out.push_str(&format!(
-        "| ツール出力 | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| ツール出力 | {} |",
         payload.buckets.tool_call_outputs
-    ));
-    out.push_str(&format!(
-        "| システムツール定義 | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| システムツール定義 | {} |",
         payload.buckets.system_tools
-    ));
-    out.push_str(&format!(
-        "| システムプロンプト | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| システムプロンプト | {} |",
         payload.buckets.system_prompt
-    ));
-    out.push_str(&format!(
-        "| システムメッセージ | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| システムメッセージ | {} |",
         payload.buckets.system_messages
-    ));
-    out.push_str(&format!(
-        "| チェックポイントバッファ | {} |\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "| チェックポイントバッファ | {} |",
         payload.buckets.checkpoint_buffer
-    ));
-    out.push_str(&format!("| 空き領域 | {} |\n", payload.buckets.free_space));
+    );
+    let _ = writeln!(&mut out, "| 空き領域 | {} |", payload.buckets.free_space);
 
     if !payload.heavy_tool_calls.is_empty() {
         out.push_str("\n## 重いツール呼び出し Top 15\n\n");
         out.push_str("| Step | ツール | 概要 | 推定トークン |\n");
         out.push_str("| ---: | --- | --- | ---: |\n");
         for item in &payload.heavy_tool_calls {
-            out.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
+            let _ = writeln!(
+                &mut out,
+                "| {} | {} | {} | {} |",
                 item.step_index,
                 escape_markdown_cell(&item.tool_name),
                 escape_markdown_cell(&item.label),
                 item.tokens
-            ));
+            );
         }
     }
 
@@ -635,14 +656,15 @@ pub fn format_session_summary_markdown(
         out.push_str("| ---: | --- | --- | --- | --- |\n");
         for sub in &payload.spawned_subagents {
             let cid = sub.conversation_id.as_deref().unwrap_or("-");
-            out.push_str(&format!(
-                "| {} | {} | {} | {} | {} |\n",
+            let _ = writeln!(
+                &mut out,
+                "| {} | {} | {} | {} | {} |",
                 sub.step_index,
                 escape_markdown_cell(&sub.type_name),
                 escape_markdown_cell(&sub.role),
                 escape_markdown_cell(&sub.model),
                 escape_markdown_cell(cid)
-            ));
+            );
         }
     }
 
@@ -800,7 +822,18 @@ pub fn format_usage_report_csv(report: &UsageReport) -> String {
 
 /// Formats a single usage breakdown table as Markdown.
 pub fn format_usage_table_markdown(report: &UsageReport, kind: UsageTableKind) -> String {
-    let mut out = String::new();
+    let row_count = match kind {
+        UsageTableKind::Daily => report.daily.len(),
+        UsageTableKind::ByModel => report.by_model.len(),
+        UsageTableKind::ByProject => report.by_project.len(),
+        UsageTableKind::BySurface => report.by_surface.len(),
+    };
+    let mut out = String::with_capacity(256 + row_count * 96);
+    append_usage_table_markdown(&mut out, report, kind);
+    out
+}
+
+fn append_usage_table_markdown(out: &mut String, report: &UsageReport, kind: UsageTableKind) {
     let first_col = match kind {
         UsageTableKind::Daily => "日付",
         UsageTableKind::ByModel => "モデル",
@@ -808,16 +841,18 @@ pub fn format_usage_table_markdown(report: &UsageReport, kind: UsageTableKind) -
         UsageTableKind::BySurface => "サーフェス",
     };
 
-    out.push_str(&format!(
-        "| {first_col} | セッション数 | 入力トークン | キャッシュトークン | キャッシュ率 | 出力トークン | Compaction |\n"
-    ));
+    let _ = writeln!(
+        out,
+        "| {first_col} | セッション数 | 入力トークン | キャッシュトークン | キャッシュ率 | 出力トークン | Compaction |"
+    );
     out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
 
     match kind {
         UsageTableKind::Daily => {
             for point in &report.daily {
-                out.push_str(&format!(
-                    "| {} | {} | {} | {} | {:.1}% | {} | {} |\n",
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {:.1}% | {} | {} |",
                     escape_markdown_cell(&point.date_ymd),
                     point.session_count,
                     point.input_tokens,
@@ -825,7 +860,7 @@ pub fn format_usage_table_markdown(report: &UsageReport, kind: UsageTableKind) -
                     calc_hit_percent(point.input_tokens, point.cached_tokens),
                     point.output_tokens,
                     point.compaction_count
-                ));
+                );
             }
         }
         UsageTableKind::ByModel | UsageTableKind::ByProject | UsageTableKind::BySurface => {
@@ -836,8 +871,9 @@ pub fn format_usage_table_markdown(report: &UsageReport, kind: UsageTableKind) -
                 UsageTableKind::Daily => unreachable!(),
             };
             for row in rows {
-                out.push_str(&format!(
-                    "| {} | {} | {} | {} | {:.1}% | {} | {} |\n",
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} | {:.1}% | {} | {} |",
                     escape_markdown_cell(&row.label),
                     row.session_count,
                     row.input_tokens,
@@ -845,42 +881,46 @@ pub fn format_usage_table_markdown(report: &UsageReport, kind: UsageTableKind) -
                     calc_hit_percent(row.input_tokens, row.cached_tokens),
                     row.output_tokens,
                     row.compaction_count
-                ));
+                );
             }
         }
     }
-
-    out
 }
 
 /// Formats the complete usage report (summary KPIs + daily, model, project, surface tables) as Markdown.
 pub fn format_usage_report_markdown(report: &UsageReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# 期間統計レポート ({})\n\n",
-        report.period.label()
-    ));
-    out.push_str(&format!(
-        "- **対象セッション数**: {}（解析済み {} / スキップ {}）\n",
+    let total_rows = report.daily.len()
+        + report.by_model.len()
+        + report.by_project.len()
+        + report.by_surface.len();
+    let mut out = String::with_capacity(1024 + total_rows * 96);
+    let _ = writeln!(&mut out, "# 期間統計レポート ({})\n", report.period.label());
+    let _ = writeln!(
+        &mut out,
+        "- **対象セッション数**: {}（解析済み {} / スキップ {}）",
         report.total_sessions, report.analyzed_sessions, report.skipped_sessions
-    ));
-    out.push_str(&format!(
-        "- **累計入力トークン**: {}\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "- **累計入力トークン**: {}",
         report.total_input_tokens
-    ));
-    out.push_str(&format!(
-        "- **累計キャッシュトークン**: {}（キャッシュ率 {:.1}%）\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "- **累計キャッシュトークン**: {}（キャッシュ率 {:.1}%）",
         report.total_cached_tokens,
         report.cache_hit_ratio * 100.0
-    ));
-    out.push_str(&format!(
-        "- **累計出力トークン**: {}\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "- **累計出力トークン**: {}",
         report.total_output_tokens
-    ));
-    out.push_str(&format!(
-        "- **Compaction 合計**: {}\n",
+    );
+    let _ = writeln!(
+        &mut out,
+        "- **Compaction 合計**: {}",
         report.total_compactions
-    ));
+    );
     if report.truncated {
         out.push_str("- **注記**: セッション件数上限により一部を切り捨てて集計しています。\n");
     }
@@ -891,8 +931,8 @@ pub fn format_usage_report_markdown(report: &UsageReport) -> String {
         UsageTableKind::ByProject,
         UsageTableKind::BySurface,
     ] {
-        out.push_str(&format!("\n## {}\n\n", kind.title_ja()));
-        out.push_str(&format_usage_table_markdown(report, kind));
+        let _ = writeln!(&mut out, "\n## {}\n", kind.title_ja());
+        append_usage_table_markdown(&mut out, report, kind);
     }
 
     out

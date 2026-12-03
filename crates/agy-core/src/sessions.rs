@@ -226,20 +226,23 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
 
     // Build fallback project catalog from summaries + projects.json
     let mut project_by_id: HashMap<String, ProjectEntry> = HashMap::new();
-    let mut project_by_path: HashMap<String, ProjectEntry> = HashMap::new();
 
     for row in raw_map.values() {
         let pid = row.project_id.trim();
         if !is_real_project_id(pid) {
             continue;
         }
-        let entry = project_by_id
-            .entry(pid.to_string())
-            .or_insert_with(|| ProjectEntry {
-                id: pid.to_string(),
-                name: String::new(),
-                folder_keys: Vec::new(),
-            });
+        let entry = if let Some(existing) = project_by_id.get_mut(pid) {
+            existing
+        } else {
+            project_by_id
+                .entry(pid.to_string())
+                .or_insert_with(|| ProjectEntry {
+                    id: pid.to_string(),
+                    name: String::new(),
+                    folder_keys: Vec::new(),
+                })
+        };
         for (idx, key) in row.workspace_keys.iter().enumerate() {
             if !entry.folder_keys.contains(key) {
                 entry.folder_keys.push(key.clone());
@@ -256,48 +259,48 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
             }
         }
     }
+    let mut project_by_path: HashMap<&str, &ProjectEntry> = HashMap::new();
     for entry in project_by_id.values() {
         if entry.name.is_empty() {
             continue;
         }
         for key in &entry.folder_keys {
-            project_by_path
-                .entry(key.clone())
-                .or_insert_with(|| entry.clone());
+            project_by_path.entry(key.as_str()).or_insert(entry);
         }
     }
 
     // Resolve parent chains (max 6 hops) and construct SessionSummary items.
-    let ids: Vec<String> = raw_map.keys().cloned().collect();
-    let mut summaries: HashMap<String, SessionSummary> = HashMap::with_capacity(ids.len());
+    let mut summaries: HashMap<String, SessionSummary> = HashMap::with_capacity(raw_map.len());
 
-    for id in &ids {
-        let meta = &raw_map[id];
-        let mut root_id = id.clone();
+    for (id, meta) in &raw_map {
+        let mut root_id = id.as_str();
         let mut cur = meta;
-        let mut inherited_project_id = meta.project_id.clone();
-        let mut inherited_keys = meta.workspace_keys.clone();
-        let mut inherited_paths = meta.workspace_paths.clone();
-        let mut visited = HashSet::new();
-        visited.insert(id.clone());
+        let mut inherited_project_id = meta.project_id.as_str();
+        let mut inherited_keys: &[String] = &meta.workspace_keys;
+        let mut inherited_paths: &[PathBuf] = &meta.workspace_paths;
+        let mut visited: [&str; 7] = [""; 7];
+        visited[0] = id.as_str();
+        let mut visited_len = 1;
 
         let mut hops = 0;
         while !cur.parent_conversation_id.is_empty() && hops < 6 {
-            let parent_id = cur.parent_conversation_id.clone();
-            if !visited.insert(parent_id.clone()) {
+            let parent_id = cur.parent_conversation_id.as_str();
+            if visited[..visited_len].contains(&parent_id) {
                 break;
             }
-            root_id = parent_id.clone();
-            if let Some(parent) = raw_map.get(&parent_id) {
+            visited[visited_len] = parent_id;
+            visited_len += 1;
+            root_id = parent_id;
+            if let Some(parent) = raw_map.get(parent_id) {
                 cur = parent;
                 if is_real_project_id(&parent.project_id)
-                    && !is_real_project_id(&inherited_project_id)
+                    && !is_real_project_id(inherited_project_id)
                 {
-                    inherited_project_id = parent.project_id.clone();
+                    inherited_project_id = parent.project_id.as_str();
                 }
                 if inherited_keys.is_empty() && !parent.workspace_keys.is_empty() {
-                    inherited_keys = parent.workspace_keys.clone();
-                    inherited_paths = parent.workspace_paths.clone();
+                    inherited_keys = &parent.workspace_keys;
+                    inherited_paths = &parent.workspace_paths;
                 }
             } else {
                 break;
@@ -307,19 +310,19 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
 
         let is_subagent = !meta.parent_conversation_id.is_empty();
         let display_title = resolve_display_title(meta, is_subagent);
-        let root_title = if root_id == *id {
+        let root_title = if root_id == id.as_str() {
             display_title.clone()
-        } else if let Some(root_raw) = raw_map.get(&root_id) {
+        } else if let Some(root_raw) = raw_map.get(root_id) {
             resolve_display_title(root_raw, false)
         } else {
-            short_id(&root_id)
+            short_id(root_id)
         };
 
         let (project_key, project_label) = resolve_session_project(
             &meta.project_id,
-            &inherited_project_id,
-            &inherited_keys,
-            &inherited_paths,
+            inherited_project_id,
+            inherited_keys,
+            inherited_paths,
             &projects_json,
             &project_by_id,
             &project_by_path,
@@ -342,14 +345,14 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
                 display_title,
                 agent_name: meta.agent_name.clone(),
                 parent_conversation_id: meta.parent_conversation_id.clone(),
-                root_session_id: root_id,
+                root_session_id: root_id.to_string(),
                 root_title,
                 is_subagent,
                 nesting_depth: meta.nesting_depth,
-                project_id: inherited_project_id,
+                project_id: inherited_project_id.to_string(),
                 project_key,
                 project_label,
-                workspace_keys: inherited_keys,
+                workspace_keys: inherited_keys.to_vec(),
                 last_modified_ms: meta.last_modified_ms,
                 effective_mtime_ms,
                 has_transcript,
@@ -365,10 +368,11 @@ pub fn load_session_index(paths: &GeminiPaths) -> SessionIndex {
     let mut seen_projects: HashMap<String, String> = HashMap::new();
 
     for summary in summaries.values() {
-        if summary.project_key != "none" && !summary.project_label.is_empty() {
-            seen_projects
-                .entry(summary.project_key.clone())
-                .or_insert_with(|| summary.project_label.clone());
+        if summary.project_key != "none"
+            && !summary.project_label.is_empty()
+            && !seen_projects.contains_key(&summary.project_key)
+        {
+            seen_projects.insert(summary.project_key.clone(), summary.project_label.clone());
         }
         if summary.is_subagent && summaries.contains_key(&summary.root_session_id) {
             children_by_root
@@ -573,7 +577,7 @@ fn resolve_session_project(
     workspace_paths: &[PathBuf],
     projects_json: &HashMap<String, String>,
     project_by_id: &HashMap<String, ProjectEntry>,
-    project_by_path: &HashMap<String, ProjectEntry>,
+    project_by_path: &HashMap<&str, &ProjectEntry>,
 ) -> (String, String) {
     // 1. Direct project_id lookup
     for pid in [own_project_id, inherited_project_id] {
@@ -590,11 +594,14 @@ fn resolve_session_project(
         if let Some(name) = projects_json.get(ws_key) {
             return (format!("path:{ws_key}"), name.clone());
         }
-        if let Some(entry) = project_by_path.get(ws_key) {
+        if let Some(entry) = project_by_path.get(ws_key.as_str()) {
             return (entry.id.clone(), entry.name.clone());
         }
         for (proj_key, name) in projects_json {
-            if ws_key.starts_with(&format!("{proj_key}/")) {
+            if ws_key
+                .strip_prefix(proj_key.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+            {
                 return (format!("path:{proj_key}"), name.clone());
             }
         }

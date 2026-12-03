@@ -1287,10 +1287,11 @@ fn render_customizations_view(
     ui.add_space(8.0);
     render_customization_filters(ui, state, palette);
 
+    let query_lower = state.customization_search.trim().to_lowercase();
     let filtered: Vec<&CustomizationItem> = inv
         .items
         .iter()
-        .filter(|item| item_matches_filters(item, state))
+        .filter(|item| item_matches_filters(item, state, &query_lower))
         .collect();
 
     ui.add_space(8.0);
@@ -1674,7 +1675,8 @@ fn kpi_card(
 }
 
 fn row_matches_filter(row: &UsageBreakdownRow, query_lower: &str) -> bool {
-    row.key.to_lowercase().contains(query_lower) || row.label.to_lowercase().contains(query_lower)
+    crate::app::contains_ignore_case(&row.key, query_lower)
+        || crate::app::contains_ignore_case(&row.label, query_lower)
 }
 
 fn row_matches_project_filter(
@@ -1691,7 +1693,11 @@ fn row_matches_project_filter(
     }
 }
 
-fn item_matches_filters(item: &CustomizationItem, state: &UsageViewState) -> bool {
+fn item_matches_filters(
+    item: &CustomizationItem,
+    state: &UsageViewState,
+    query_lower: &str,
+) -> bool {
     if let Some(timing) = state.timing_filter
         && item.timing != timing
     {
@@ -1702,15 +1708,14 @@ fn item_matches_filters(item: &CustomizationItem, state: &UsageViewState) -> boo
     {
         return false;
     }
-    let query = state.customization_search.trim().to_lowercase();
-    if query.is_empty() {
+    if query_lower.is_empty() {
         return true;
     }
-    item.name.to_lowercase().contains(&query)
-        || item.source.to_lowercase().contains(&query)
-        || item.path.to_string_lossy().to_lowercase().contains(&query)
-        || kind_label(item.kind).to_lowercase().contains(&query)
-        || timing_label(item.timing).to_lowercase().contains(&query)
+    crate::app::contains_ignore_case(&item.name, query_lower)
+        || crate::app::contains_ignore_case(&item.source, query_lower)
+        || crate::app::contains_ignore_case(&item.path.to_string_lossy(), query_lower)
+        || crate::app::contains_ignore_case(kind_label(item.kind), query_lower)
+        || crate::app::contains_ignore_case(timing_label(item.timing), query_lower)
 }
 
 fn period_label(period: UsagePeriod) -> &'static str {
