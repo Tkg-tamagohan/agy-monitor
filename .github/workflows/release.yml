@@ -50,13 +50,6 @@ jobs:
           import subprocess
           import sys
 
-          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
-          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
-          if not m:
-              print("Failed to read [workspace.package].version from Cargo.toml", file=sys.stderr)
-              sys.exit(1)
-          cargo_version = m.group(1)
-
           event = os.environ.get("EVENT_NAME", "")
           ref_name = os.environ.get("REF_NAME", "")
           input_tag = os.environ.get("INPUT_TAG", "").strip()
@@ -70,8 +63,7 @@ jobs:
                   release_tag = input_tag
                   should_publish = True
               else:
-                  short_sha = source_sha[:7] if source_sha else "local"
-                  release_tag = f"v{cargo_version}-dryrun-{short_sha}"
+                  release_tag = ""
                   should_publish = False
           else:
               print(f"Unsupported event: {event}", file=sys.stderr)
@@ -81,20 +73,13 @@ jobs:
               if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$", release_tag):
                   print(f"Invalid release tag format: {release_tag}", file=sys.stderr)
                   sys.exit(1)
-              expected_tag = f"v{cargo_version}"
-              if release_tag != expected_tag:
-                  print(
-                      f"Release tag ({release_tag}) does not match Cargo.toml workspace version ({expected_tag})",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
               tag_sha = subprocess.run(
-                  ["git", "rev-list", "-n", "1", release_tag],
+                  ["git", "rev-list", "-n", "1", f"refs/tags/{release_tag}"],
                   capture_output=True,
                   text=True,
               )
               if tag_sha.returncode != 0 or not tag_sha.stdout.strip():
-                  print(f"Tag {release_tag} not found in git repository", file=sys.stderr)
+                  print(f"Tag refs/tags/{release_tag} not found in git repository", file=sys.stderr)
                   sys.exit(1)
               resolved_sha = tag_sha.stdout.strip()
               if event == "push" and resolved_sha != source_sha:
@@ -104,6 +89,29 @@ jobs:
                   )
                   sys.exit(1)
               source_sha = resolved_sha
+              subprocess.run(
+                  ["git", "checkout", "--detach", source_sha],
+                  check=True,
+              )
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              print("Failed to read [workspace.package].version from Cargo.toml", file=sys.stderr)
+              sys.exit(1)
+          cargo_version = m.group(1)
+
+          if should_publish:
+              expected_tag = f"v{cargo_version}"
+              if release_tag != expected_tag:
+                  print(
+                      f"Release tag ({release_tag}) does not match Cargo.toml workspace version ({expected_tag})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          else:
+              short_sha = source_sha[:7] if source_sha else "local"
+              release_tag = f"v{cargo_version}-dryrun-{short_sha}"
 
           asset_version = release_tag.lstrip("v")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:

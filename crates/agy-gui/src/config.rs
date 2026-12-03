@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -375,91 +375,9 @@ pub fn sanitize_poll_interval_secs(secs: u64) -> u64 {
     secs.clamp(MIN_POLL_INTERVAL_SECS, MAX_POLL_INTERVAL_SECS)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn resolve_best_effort(path: &Path) -> PathBuf {
-    let normalized = normalize_lexical(path);
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = normalized.as_path();
-    while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            return normalized;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return normalized;
-        };
-        cur = parent;
-    }
-    let Ok(mut base) = fs::canonicalize(cur) else {
-        return normalized;
-    };
-    for name in tail.into_iter().rev() {
-        base.push(name);
-    }
-    base
-}
-
-fn canonical_compare_key(path: &Path) -> String {
-    let s = resolve_best_effort(path).to_string_lossy().into_owned();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    if cfg!(windows) {
-        stripped.replace('/', "\\").to_ascii_lowercase()
-    } else {
-        stripped.to_string()
-    }
-}
-
-fn path_starts_with_dir(target: &Path, dir: &Path) -> bool {
-    let t = canonical_compare_key(target);
-    let d = canonical_compare_key(dir);
-    let d_trimmed = d.trim_end_matches(['\\', '/']);
-    if d_trimmed.is_empty() {
-        return false;
-    }
-    if t == d_trimmed {
-        return true;
-    }
-    if let Some(rest) = t.strip_prefix(d_trimmed) {
-        return rest.starts_with('\\') || rest.starts_with('/');
-    }
-    false
-}
-
 /// Returns `true` if `path` resides inside `~/.gemini/` (or the supplied `gemini_root`).
 pub fn is_path_inside_gemini(path: &Path, gemini_root: Option<&Path>) -> bool {
-    if let Some(root) = gemini_root
-        && path_starts_with_dir(path, root)
-    {
-        return true;
-    }
-    if let Some(home) = dirs::home_dir() {
-        let default_gemini = home.join(".gemini");
-        if path_starts_with_dir(path, &default_gemini) {
-            return true;
-        }
-    }
-    let normalized = normalize_lexical(path);
-    normalized.components().any(|c| match c {
-        Component::Normal(seg) => seg
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".gemini")),
-        _ => false,
-    })
+    agy_core::export::is_path_inside_gemini(path, gemini_root)
 }
 
 pub fn load_config_from_path(path: &Path) -> ConfigLoadResult {
@@ -519,6 +437,17 @@ pub fn load_config_from_path(path: &Path) -> ConfigLoadResult {
     }
 }
 
+fn resolve_config_parent(path: &Path) -> Result<&Path, ConfigSaveError> {
+    if path.file_name().is_none() {
+        return Err(ConfigSaveError::MissingParent(path.to_path_buf()));
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(ConfigSaveError::MissingParent(path.to_path_buf())),
+    }
+}
+
 pub fn save_config_to_path(
     path: &Path,
     config: &AppConfig,
@@ -527,9 +456,7 @@ pub fn save_config_to_path(
     if is_path_inside_gemini(path, gemini_root) {
         return Err(ConfigSaveError::ForbiddenGeminiPath(path.to_path_buf()));
     }
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Err(ConfigSaveError::MissingParent(path.to_path_buf()));
-    };
+    let parent = resolve_config_parent(path)?;
     fs::create_dir_all(parent).map_err(|source| ConfigSaveError::Io {
         path: parent.to_path_buf(),
         source,
@@ -772,5 +699,21 @@ mod tests {
         alert.sanitize();
         assert_eq!(alert.warn_percent, MIN_WARN_PERCENT);
         assert_eq!(alert.danger_percent, MIN_DANGER_PERCENT);
+    }
+
+    #[test]
+    fn cfg_08_bare_relative_filename_resolves_to_curdir_and_empty_rejected() {
+        assert_eq!(
+            resolve_config_parent(Path::new("my_config.json")).unwrap(),
+            Path::new(".")
+        );
+        assert!(matches!(
+            resolve_config_parent(Path::new("")),
+            Err(ConfigSaveError::MissingParent(_))
+        ));
+        assert!(matches!(
+            resolve_config_parent(Path::new("/")),
+            Err(ConfigSaveError::MissingParent(_))
+        ));
     }
 }

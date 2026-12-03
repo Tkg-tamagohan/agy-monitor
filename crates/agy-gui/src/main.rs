@@ -128,12 +128,29 @@ struct ResolvedLaunch {
     viewport_config: AppConfig,
 }
 
+fn absolutize_cli_path(path: PathBuf, cwd: Option<&std::path::Path>) -> PathBuf {
+    if path.is_relative()
+        && let Some(base) = cwd
+    {
+        return base.join(path);
+    }
+    path
+}
+
 fn resolve_launch(opts: CliOptions) -> ResolvedLaunch {
+    let cwd = std::env::current_dir().ok();
+    resolve_launch_with_cwd(opts, cwd.as_deref())
+}
+
+fn resolve_launch_with_cwd(opts: CliOptions, cwd: Option<&std::path::Path>) -> ResolvedLaunch {
     let paths = match opts.gemini_dir {
-        Some(dir) => GeminiPaths::from_gemini_dir(dir),
+        Some(dir) => GeminiPaths::from_gemini_dir(absolutize_cli_path(dir, cwd)),
         None => GeminiPaths::discover().unwrap_or_else(|_| GeminiPaths::from_gemini_dir(".gemini")),
     };
-    let config_path = opts.config_path.or_else(default_config_path);
+    let config_path = opts
+        .config_path
+        .map(|p| absolutize_cli_path(p, cwd))
+        .or_else(default_config_path);
     let loaded = config_path
         .as_deref()
         .map(load_config_from_path)
@@ -339,5 +356,31 @@ mod tests {
         assert_eq!(launch.config_path, Some(missing_cfg));
         assert_eq!(launch.loaded.config, AppConfig::default());
         assert!(!launch.loaded.autosave_suppressed);
+    }
+
+    #[test]
+    fn cli_05_bare_relative_config_filename_saves_successfully() {
+        let tmp = TempDir::new().unwrap();
+        let launch = resolve_launch_with_cwd(
+            CliOptions {
+                gemini_dir: Some(PathBuf::from("my_gemini")),
+                config_path: Some(PathBuf::from("my_config.json")),
+                compact: false,
+                always_on_top: false,
+            },
+            Some(tmp.path()),
+        );
+
+        let cfg_path = launch.config_path.expect("config path expected");
+        assert_eq!(cfg_path, tmp.path().join("my_config.json"));
+        assert_eq!(launch.paths.gemini_dir, tmp.path().join("my_gemini"));
+
+        save_config_to_path(
+            &cfg_path,
+            &launch.loaded.config,
+            Some(&launch.paths.gemini_dir),
+        )
+        .expect("saving bare relative --config filename must succeed");
+        assert!(cfg_path.is_file());
     }
 }

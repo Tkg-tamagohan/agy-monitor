@@ -99,8 +99,16 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve_best_effort(path: &Path) -> PathBuf {
-    let normalized = normalize_lexical(path);
+fn resolve_best_effort_with_base(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    let abs = if path.is_relative() {
+        match base_dir {
+            Some(base) => base.join(path),
+            None => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = normalize_lexical(&abs);
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = normalized.as_path();
     while !cur.exists() {
@@ -122,8 +130,10 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
     base
 }
 
-fn canonical_compare_key(path: &Path) -> String {
-    let s = resolve_best_effort(path).to_string_lossy().into_owned();
+fn canonical_compare_key_with_base(path: &Path, base_dir: Option<&Path>) -> String {
+    let s = resolve_best_effort_with_base(path, base_dir)
+        .to_string_lossy()
+        .into_owned();
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     if cfg!(windows) {
         stripped.replace('/', "\\").to_ascii_lowercase()
@@ -132,9 +142,9 @@ fn canonical_compare_key(path: &Path) -> String {
     }
 }
 
-fn path_starts_with_dir(target: &Path, dir: &Path) -> bool {
-    let t = canonical_compare_key(target);
-    let d = canonical_compare_key(dir);
+fn path_starts_with_dir_with_base(target: &Path, dir: &Path, base_dir: Option<&Path>) -> bool {
+    let t = canonical_compare_key_with_base(target, base_dir);
+    let d = canonical_compare_key_with_base(dir, base_dir);
     let d_trimmed = d.trim_end_matches(['\\', '/']);
     if d_trimmed.is_empty() {
         return false;
@@ -148,26 +158,35 @@ fn path_starts_with_dir(target: &Path, dir: &Path) -> bool {
     false
 }
 
-/// Returns `true` if `path` resides inside `~/.gemini/` or the supplied `gemini_root`.
-pub fn is_path_inside_gemini(path: &Path, gemini_root: Option<&Path>) -> bool {
+fn is_path_inside_gemini_with_base(
+    path: &Path,
+    gemini_root: Option<&Path>,
+    base_dir: Option<&Path>,
+) -> bool {
     if let Some(root) = gemini_root
-        && path_starts_with_dir(path, root)
+        && path_starts_with_dir_with_base(path, root, base_dir)
     {
         return true;
     }
     if let Some(home) = dirs::home_dir() {
         let default_gemini = home.join(".gemini");
-        if path_starts_with_dir(path, &default_gemini) {
+        if path_starts_with_dir_with_base(path, &default_gemini, base_dir) {
             return true;
         }
     }
-    let normalized = normalize_lexical(path);
-    normalized.components().any(|c| match c {
+    let resolved = resolve_best_effort_with_base(path, base_dir);
+    resolved.components().any(|c| match c {
         Component::Normal(seg) => seg
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(".gemini")),
         _ => false,
     })
+}
+
+/// Returns `true` if `path` resides inside `~/.gemini/` or the supplied `gemini_root`.
+pub fn is_path_inside_gemini(path: &Path, gemini_root: Option<&Path>) -> bool {
+    let cwd = std::env::current_dir().ok();
+    is_path_inside_gemini_with_base(path, gemini_root, cwd.as_deref())
 }
 
 /// Ensures `path` is non-empty and not inside `~/.gemini/` (or `gemini_root`).
@@ -1163,5 +1182,58 @@ mod tests {
         assert_eq!(p2.file_name().unwrap(), "usage_20261203-120000_1.csv");
         assert_eq!(fs::read_to_string(&p1).unwrap(), "first");
         assert_eq!(fs::read_to_string(&p2).unwrap(), "second");
+    }
+
+    #[test]
+    fn exp_05_relative_paths_and_dot_inside_gemini_are_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let fake_gemini = tmp.path().join("custom_gemini");
+        fs::create_dir_all(&fake_gemini).unwrap();
+
+        // When CWD is inside gemini_root, non-existent relative paths and "." must be rejected.
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("exports"),
+            Some(&fake_gemini),
+            Some(&fake_gemini),
+        ));
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("./agy-monitor-exports"),
+            Some(&fake_gemini),
+            Some(&fake_gemini),
+        ));
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("."),
+            Some(&fake_gemini),
+            Some(&fake_gemini),
+        ));
+
+        // When CWD is inside a `.gemini` directory (even without explicit gemini_root),
+        // relative paths and "." must still be rejected.
+        let dot_gemini = tmp.path().join(".gemini");
+        fs::create_dir_all(&dot_gemini).unwrap();
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("exports"),
+            None,
+            Some(&dot_gemini),
+        ));
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("."),
+            None,
+            Some(&dot_gemini),
+        ));
+
+        // Relative non-existent gemini_root and relative target under it must also be caught.
+        assert!(is_path_inside_gemini_with_base(
+            Path::new("nonexistent_gemini/exports"),
+            Some(Path::new("nonexistent_gemini")),
+            Some(tmp.path()),
+        ));
+
+        // Sibling relative path outside gemini_root remains allowed.
+        assert!(!is_path_inside_gemini_with_base(
+            Path::new("safe_exports"),
+            Some(&fake_gemini),
+            Some(tmp.path()),
+        ));
     }
 }
