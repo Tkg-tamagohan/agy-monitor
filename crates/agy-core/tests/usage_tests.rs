@@ -963,3 +963,480 @@ fn usage_09_model_breakdown_ignores_pbtxt_fallback_when_db_model_missing() {
     .unwrap();
     assert_eq!(report_fresh.by_model, report1.by_model);
 }
+
+#[test]
+fn usage_10_custom_range_inclusive_boundaries_and_reversed_empty() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("antigravity");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let id_before = "10000000-0000-0000-0000-000000000001";
+    let id_start = "10000000-0000-0000-0000-000000000002";
+    let id_end = "10000000-0000-0000-0000-000000000003";
+    let id_after = "10000000-0000-0000-0000-000000000004";
+
+    for id in [id_before, id_start, id_end, id_after] {
+        write_transcript(&app_dir, id, &[planner_step(0, 1000, 500, 100)]);
+    }
+
+    let mut by_id = HashMap::new();
+    by_id.insert(
+        id_before.to_string(),
+        make_summary(
+            id_before,
+            Surface::App,
+            &app_dir,
+            "path:c:/repo/a",
+            "a",
+            local_ms(2026, 11, 9, 23, 59, 59),
+        ),
+    );
+    by_id.insert(
+        id_start.to_string(),
+        make_summary(
+            id_start,
+            Surface::App,
+            &app_dir,
+            "path:c:/repo/a",
+            "a",
+            local_ms(2026, 11, 10, 0, 0, 1),
+        ),
+    );
+    by_id.insert(
+        id_end.to_string(),
+        make_summary(
+            id_end,
+            Surface::App,
+            &app_dir,
+            "path:c:/repo/a",
+            "a",
+            local_ms(2026, 11, 15, 23, 59, 59),
+        ),
+    );
+    by_id.insert(
+        id_after.to_string(),
+        make_summary(
+            id_after,
+            Surface::App,
+            &app_dir,
+            "path:c:/repo/a",
+            "a",
+            local_ms(2026, 11, 16, 0, 0, 0),
+        ),
+    );
+
+    let index = SessionIndex {
+        by_id,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut cache = UsageCache::default();
+    let now = local_dt(2026, 11, 20, 12, 0, 0);
+
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
+    let end = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+    let range = UsagePeriod::CustomRange { start, end };
+    assert_eq!(range.label(), "任意範囲");
+
+    let report = aggregate_usage_at(
+        &index,
+        range,
+        DEFAULT_MAX_USAGE_SESSIONS,
+        &mut cache,
+        &cancel,
+        now,
+    )
+    .unwrap();
+    assert_eq!(report.total_sessions, 2);
+    assert_eq!(report.analyzed_sessions, 2);
+    assert_eq!(report.sessions.len(), 2);
+    let ids: Vec<&str> = report
+        .sessions
+        .iter()
+        .map(|s| s.conversation_id.as_str())
+        .collect();
+    assert!(ids.contains(&id_start));
+    assert!(ids.contains(&id_end));
+    assert!(!ids.contains(&id_before));
+    assert!(!ids.contains(&id_after));
+
+    // Reversed range (start > end) returns empty report.
+    let reversed = UsagePeriod::CustomRange {
+        start: end,
+        end: start,
+    };
+    let empty_report = aggregate_usage_at(
+        &index,
+        reversed,
+        DEFAULT_MAX_USAGE_SESSIONS,
+        &mut cache,
+        &cancel,
+        now,
+    )
+    .unwrap();
+    assert_eq!(empty_report.total_sessions, 0);
+    assert_eq!(empty_report.analyzed_sessions, 0);
+    assert!(empty_report.sessions.is_empty());
+    assert!(empty_report.heavy_tools.is_empty());
+}
+
+#[test]
+fn usage_11_heavy_tools_aggregation_and_session_rows_with_cache_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("antigravity");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let id1 = "20000000-0000-0000-0000-000000000001";
+    let id2 = "20000000-0000-0000-0000-000000000002";
+
+    let planner_with_tools = |idx: u64, input: u64, cached: u64, output: u64, tools: &[&str]| {
+        let tcs: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "args": { "Path": "C:\\repo\\a.rs" } }))
+            .collect();
+        serde_json::json!({
+            "step_index": idx,
+            "type": "PLANNER_RESPONSE",
+            "input_tokens": input,
+            "cache_read_tokens": cached,
+            "output_tokens": output,
+            "tool_calls": tcs,
+        })
+    };
+    let tool_result_step = |idx: u64, len: usize| {
+        serde_json::json!({
+            "step_index": idx,
+            "type": "GENERIC",
+            "content": "x".repeat(len),
+        })
+    };
+
+    write_transcript(
+        &app_dir,
+        id1,
+        &[
+            planner_with_tools(0, 2000, 1000, 200, &["read_file", "run_command"]),
+            tool_result_step(1, 1200),
+            tool_result_step(2, 400),
+        ],
+    );
+    write_transcript(
+        &app_dir,
+        id2,
+        &[
+            planner_with_tools(0, 3000, 1500, 300, &["read_file", "search_web"]),
+            tool_result_step(1, 800),
+            tool_result_step(2, 200),
+        ],
+    );
+    write_conversation_db_model(&app_dir, id1, "gemini-2.5-pro");
+    write_conversation_db_model(&app_dir, id2, "gemini-2.5-pro");
+
+    let mut by_id = HashMap::new();
+    by_id.insert(
+        id1.to_string(),
+        make_summary(
+            id1,
+            Surface::App,
+            &app_dir,
+            "path:c:/repo/alpha",
+            "alpha",
+            local_ms(2026, 11, 12, 10, 0, 0),
+        ),
+    );
+    by_id.insert(
+        id2.to_string(),
+        make_summary(
+            id2,
+            Surface::Cli,
+            &app_dir,
+            "path:c:/repo/beta",
+            "beta",
+            local_ms(2026, 11, 13, 10, 0, 0),
+        ),
+    );
+
+    let index = SessionIndex {
+        by_id,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut cache = UsageCache::default();
+
+    let report1 = aggregate_usage(
+        &index,
+        UsagePeriod::AllTime,
+        DEFAULT_MAX_USAGE_SESSIONS,
+        &mut cache,
+        &cancel,
+    )
+    .unwrap();
+
+    assert_eq!(cache.len(), 2);
+    assert_eq!(report1.sessions.len(), 2);
+    // Ordered by effective_mtime_ms desc (id2 newer than id1).
+    assert_eq!(report1.sessions[0].conversation_id, id2);
+    assert_eq!(report1.sessions[0].project_key, "path:c:/repo/beta");
+    assert_eq!(report1.sessions[0].surface_label, "cli");
+    assert_eq!(report1.sessions[1].conversation_id, id1);
+    assert_eq!(report1.sessions[1].surface_label, "app");
+
+    // Heavy tools aggregated across sessions.
+    assert!(
+        !report1.heavy_tools.is_empty(),
+        "heavy_tools must be populated from tool calls"
+    );
+    let read_tool = report1
+        .heavy_tools
+        .iter()
+        .find(|t| t.tool_name == "read_file")
+        .expect("read_file must appear in heavy_tools");
+    assert_eq!(read_tool.call_count, 2);
+    assert_eq!(read_tool.session_count, 2);
+    assert!(read_tool.total_tokens > 0);
+    assert_eq!(
+        report1.heavy_tools[0].tool_name, "read_file",
+        "read_file should rank first by total_tokens"
+    );
+
+    // Second aggregation uses UsageCache and produces identical heavy_tools & sessions.
+    let report2 = aggregate_usage(
+        &index,
+        UsagePeriod::AllTime,
+        DEFAULT_MAX_USAGE_SESSIONS,
+        &mut cache,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(report2.heavy_tools, report1.heavy_tools);
+    assert_eq!(report2.sessions, report1.sessions);
+}
+
+#[test]
+fn usage_12_monitor_refresh_project_customizations_opt_in_and_isolated() {
+    use std::path::PathBuf;
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle};
+    use agy_core::paths::GeminiPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    std::fs::create_dir_all(gemini.join("antigravity")).unwrap();
+
+    let project = tmp.path().join("opt-in-repo");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("AGENTS.md"), b"# Project AGENTS rules").unwrap();
+
+    let (notify_tx, notify_rx) = mpsc::channel::<()>();
+    let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
+    cfg.poll_interval = Duration::from_secs(60);
+    cfg.notify = Some(Arc::new(move || {
+        let _ = notify_tx.send(());
+    }));
+
+    let handle = MonitorHandle::start(cfg);
+
+    // Wait for initial poll completion.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.index_reload_count() == 0 && Instant::now() < deadline {
+        let _ = notify_rx.recv_timeout(Duration::from_millis(50));
+    }
+    let reloads_before = handle.index_reload_count();
+    assert!(reloads_before >= 1);
+
+    // Trigger opt-in project customization scan.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(
+        project.clone(),
+    ));
+
+    let scan_deadline = Instant::now() + Duration::from_secs(5);
+    let snap = loop {
+        let s = handle.snapshot();
+        if s.project_customizations.is_some() && !s.project_customizations_loading {
+            break s;
+        }
+        assert!(
+            Instant::now() < scan_deadline,
+            "timed out waiting for project customizations scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(50));
+    };
+
+    assert_eq!(snap.project_customizations_root, Some(project));
+    let proj_inv = snap.project_customizations.unwrap();
+    assert!(proj_inv.items.iter().any(|i| i.name == "AGENTS.md"));
+    assert_eq!(
+        handle.index_reload_count(),
+        reloads_before,
+        "opt-in project scan must not affect normal poller index_reload_count"
+    );
+
+    // Empty path returns empty result with guidance warning.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(PathBuf::new()));
+    let empty_deadline = Instant::now() + Duration::from_secs(5);
+    let empty_snap = loop {
+        let s = handle.snapshot();
+        if s.project_customizations_root.is_none() && !s.project_customizations_loading {
+            break s;
+        }
+        assert!(
+            Instant::now() < empty_deadline,
+            "timed out waiting for empty project scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(50));
+    };
+    let empty_inv = empty_snap.project_customizations.unwrap();
+    assert!(empty_inv.items.is_empty());
+    assert!(!empty_inv.scan_warnings.is_empty());
+}
+
+#[test]
+fn usage_13_project_scan_transition_preserves_root_result_pair_and_snapshot_resolves_root() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use agy_core::monitor::{MonitorCommand, MonitorConfig, MonitorHandle};
+    use agy_core::paths::GeminiPaths;
+
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let app_dir = gemini.join("antigravity");
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let project_a = tmp.path().join("project-a");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::write(project_a.join("AGENTS.md"), b"# Project A rules").unwrap();
+
+    let project_b = tmp.path().join("project-b");
+    let b_rules = project_b.join(".agent").join("rules");
+    std::fs::create_dir_all(&b_rules).unwrap();
+    for i in 0..40 {
+        std::fs::write(b_rules.join(format!("b_{i:02}.md")), b"# Project B rule").unwrap();
+    }
+
+    // Seed a session whose workspace_uris points to project_a so the poller resolves selected_project_root.
+    let conv_id = "30000000-0000-0000-0000-000000000001";
+    write_transcript(&app_dir, conv_id, &[planner_step(0, 1000, 500, 100)]);
+    let sum_db = app_dir.join("conversation_summaries.db");
+    let conn = rusqlite::Connection::open(&sum_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+    let uri = format!(
+        "file:///{}",
+        project_a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let uris_json = serde_json::to_string(&vec![uri]).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, 'Project A Session', '', ?2, '', '', '', 0, '2026-11-20 10:00:00+00:00')",
+        rusqlite::params![conv_id, uris_json],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (notify_tx, notify_rx) = mpsc::channel::<()>();
+    let observed_mismatch = Arc::new(Mutex::new(None::<String>));
+    let mut cfg = MonitorConfig::new(GeminiPaths::from_gemini_dir(&gemini));
+    cfg.poll_interval = Duration::from_secs(60);
+    cfg.notify = Some(Arc::new(move || {
+        let _ = notify_tx.send(());
+    }));
+
+    let handle = MonitorHandle::start(cfg);
+
+    // 1. Verify poller resolves selected_project_root off the UI thread.
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    let init_snap = loop {
+        let s = handle.snapshot();
+        if s.selected_id.as_deref() == Some(conv_id) {
+            break s;
+        }
+        assert!(
+            Instant::now() < init_deadline,
+            "timed out waiting for initial session selection"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(50));
+    };
+    let resolved_root = init_snap
+        .selected_project_root
+        .expect("selected_project_root must be resolved by monitor poller");
+    assert_eq!(
+        resolved_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase(),
+        project_a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase()
+    );
+
+    // 2. Scan project A and wait until completed.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(
+        project_a.clone(),
+    ));
+    let a_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = handle.snapshot();
+        if s.project_customizations_root.as_ref() == Some(&project_a)
+            && !s.project_customizations_loading
+        {
+            let inv = s.project_customizations.as_ref().unwrap();
+            assert!(inv.items.iter().all(|i| i.path.starts_with(&project_a)));
+            break;
+        }
+        assert!(
+            Instant::now() < a_deadline,
+            "timed out waiting for project A scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(20));
+    }
+
+    // 3. Start scanning project B and assert that during every notification (including while loading),
+    //    project_customizations_root and project_customizations always belong to the same project.
+    handle.send(MonitorCommand::RefreshProjectCustomizations(
+        project_b.clone(),
+    ));
+    let b_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = handle.snapshot();
+        if let (Some(root), Some(inv)) = (&s.project_customizations_root, &s.project_customizations)
+            && let Some(bad) = inv.items.iter().find(|i| !i.path.starts_with(root))
+        {
+            *observed_mismatch.lock().unwrap() = Some(format!(
+                "mismatched pair: root={} item={}",
+                root.display(),
+                bad.path.display()
+            ));
+        }
+        if s.project_customizations_root.as_ref() == Some(&project_b)
+            && !s.project_customizations_loading
+        {
+            let inv = s.project_customizations.as_ref().unwrap();
+            assert_eq!(inv.items.len(), 40);
+            break;
+        }
+        assert!(
+            Instant::now() < b_deadline,
+            "timed out waiting for project B scan"
+        );
+        let _ = notify_rx.recv_timeout(Duration::from_millis(10));
+    }
+    assert_eq!(*observed_mismatch.lock().unwrap(), None);
+}

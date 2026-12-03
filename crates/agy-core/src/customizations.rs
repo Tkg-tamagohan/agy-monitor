@@ -18,6 +18,10 @@ pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_SCAN_DEPTH: usize = 8;
 pub const MAX_WARNINGS: usize = 50;
 
+pub const MAX_PROJECT_SCAN_FILES: usize = 200;
+pub const MAX_PROJECT_SCAN_STAT_PROBES: usize = MAX_PROJECT_SCAN_FILES * 4;
+pub const MAX_PROJECT_SCAN_DEPTH: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CustomizationKind {
     McpTool,
@@ -25,6 +29,7 @@ pub enum CustomizationKind {
     RuleFile,
     SkillIndex,
     CustomAgent,
+    HookConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,7 +181,34 @@ pub fn scan_customizations_cancellable(
         return None;
     }
 
-    // 4. config/plugins/<plugin>/ rules, skills, agents, and subagents
+    // 4. config/rules/, config/skills/, config/hooks.json
+    // Note: config/config.json is intentionally never read.
+    if has_config {
+        let config_rules_dir = config_dir.join("rules");
+        if ctx.enter_dir(&config_rules_dir)
+            && !scan_plugin_rules_dir(&mut ctx, &config_rules_dir, "config", 2)
+        {
+            return None;
+        }
+
+        let config_skills_dir = config_dir.join("skills");
+        if ctx.enter_dir(&config_skills_dir)
+            && !scan_skills_dir(&mut ctx, &config_skills_dir, "config", 2)
+        {
+            return None;
+        }
+
+        let config_hooks = config_dir.join("hooks.json");
+        if !scan_hooks_config_file(&mut ctx, &config_hooks, "config") {
+            return None;
+        }
+    }
+
+    if ctx.is_cancelled() {
+        return None;
+    }
+
+    // 5. config/plugins/<plugin>/ rules, skills, agents, subagents, and hooks.json
     if let Some(entries) = &plugin_entries {
         for (plugin_name, plugin_path, ft) in entries {
             if ctx.is_cancelled() {
@@ -213,7 +245,120 @@ pub fn scan_customizations_cancellable(
                     return None;
                 }
             }
+
+            let plugin_hooks = plugin_path.join("hooks.json");
+            if !scan_hooks_config_file(&mut ctx, &plugin_hooks, &source) {
+                return None;
+            }
         }
+    }
+
+    if ctx.is_cancelled() {
+        return None;
+    }
+
+    Some(ctx.finish())
+}
+
+/// Resolves the first existing non-symlink directory from a session's `workspace_keys`.
+pub fn resolve_project_root_from_workspace_keys(workspace_keys: &[String]) -> Option<PathBuf> {
+    for raw_key in workspace_keys {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(trimmed);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn scan_project_customizations(project_root: &Path) -> CustomizationInventory {
+    let cancel = AtomicBool::new(false);
+    scan_project_customizations_cancellable(project_root, &cancel).unwrap_or_default()
+}
+
+/// Opt-in project-side customization scan with independent bounded limits
+/// (`MAX_PROJECT_SCAN_FILES = 200`, `MAX_PROJECT_SCAN_DEPTH = 4`).
+/// Skips symlinks and ignored directories (`.git`, `target`, `node_modules`).
+pub fn scan_project_customizations_cancellable(
+    project_root: &Path,
+    cancel: &AtomicBool,
+) -> Option<CustomizationInventory> {
+    let mut ctx = ScanContext::new_with_limits(
+        project_root,
+        cancel,
+        MAX_PROJECT_SCAN_FILES,
+        MAX_PROJECT_SCAN_STAT_PROBES,
+        MAX_PROJECT_SCAN_DEPTH,
+    );
+    if ctx.is_cancelled() {
+        return None;
+    }
+
+    match std::fs::symlink_metadata(project_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                ctx.push_warning("project root is a symlink; scan skipped".to_string());
+                return Some(ctx.finish());
+            }
+            if !meta.file_type().is_dir() {
+                ctx.push_warning("project root is not a directory; scan skipped".to_string());
+                return Some(ctx.finish());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ctx.push_warning("project root does not exist; scan skipped".to_string());
+            return Some(ctx.finish());
+        }
+        Err(err) => {
+            ctx.push_warning(format!(
+                "project root could not be inspected ({:?}); scan skipped",
+                err.kind()
+            ));
+            return Some(ctx.finish());
+        }
+    }
+
+    // 1. Root AGENTS.md
+    let root_agents = project_root.join("AGENTS.md");
+    if !scan_single_rule_file(&mut ctx, &root_agents, "project") {
+        return None;
+    }
+
+    // 2. .agent/ (workflows/, rules/, skills/, hooks.json)
+    let dot_agent = project_root.join(".agent");
+    if ctx.enter_dir(&dot_agent) {
+        for sub in ["workflows", "rules"] {
+            let dir = dot_agent.join(sub);
+            if ctx.enter_dir(&dir) && !scan_project_rules_dir(&mut ctx, &dir, "project:.agent", 2) {
+                return None;
+            }
+        }
+        let skills_dir = dot_agent.join("skills");
+        if ctx.enter_dir(&skills_dir)
+            && !scan_skills_dir(&mut ctx, &skills_dir, "project:.agent", 2)
+        {
+            return None;
+        }
+        let hooks_file = dot_agent.join("hooks.json");
+        if !scan_hooks_config_file(&mut ctx, &hooks_file, "project:.agent") {
+            return None;
+        }
+    }
+
+    if ctx.is_cancelled() {
+        return None;
+    }
+
+    // 3. Nested AGENTS.md files under non-ignored subdirectories up to MAX_PROJECT_SCAN_DEPTH
+    if !scan_project_nested_agents(&mut ctx, project_root, 0) {
+        return None;
     }
 
     if ctx.is_cancelled() {
@@ -239,12 +384,31 @@ struct ScanContext<'a> {
     files_scanned: usize,
     stat_probes: usize,
     scan_limit_warned: bool,
+    max_files: usize,
+    max_stat_probes: usize,
+    max_depth: usize,
 }
 
 impl<'a> ScanContext<'a> {
     fn new(gemini_dir: &'a Path, cancel: &'a AtomicBool) -> Self {
-        Self {
+        Self::new_with_limits(
             gemini_dir,
+            cancel,
+            MAX_SCAN_FILES,
+            MAX_STAT_PROBES,
+            MAX_SCAN_DEPTH,
+        )
+    }
+
+    fn new_with_limits(
+        root_dir: &'a Path,
+        cancel: &'a AtomicBool,
+        max_files: usize,
+        max_stat_probes: usize,
+        max_depth: usize,
+    ) -> Self {
+        Self {
+            gemini_dir: root_dir,
             cancel,
             items: Vec::new(),
             mcp_tool_eager: HashMap::new(),
@@ -255,6 +419,9 @@ impl<'a> ScanContext<'a> {
             files_scanned: 0,
             stat_probes: 0,
             scan_limit_warned: false,
+            max_files,
+            max_stat_probes,
+            max_depth,
         }
     }
 
@@ -316,18 +483,19 @@ impl<'a> ScanContext<'a> {
     }
 
     fn file_limit_reached(&self) -> bool {
-        self.files_scanned >= MAX_SCAN_FILES
+        self.files_scanned >= self.max_files
     }
 
     fn stat_limit_reached(&self) -> bool {
-        self.stat_probes >= MAX_STAT_PROBES
+        self.stat_probes >= self.max_stat_probes
     }
 
     fn warn_file_limit_once(&mut self) {
         if !self.scan_limit_warned {
             self.scan_limit_warned = true;
             self.push_warning(format!(
-                "scan file limit reached ({MAX_SCAN_FILES}); remaining files skipped"
+                "scan file limit reached ({}); remaining files skipped",
+                self.max_files
             ));
         }
     }
@@ -336,7 +504,8 @@ impl<'a> ScanContext<'a> {
         if !self.scan_limit_warned {
             self.scan_limit_warned = true;
             self.push_warning(format!(
-                "scan stat probe limit reached ({MAX_STAT_PROBES}); remaining entries skipped"
+                "scan stat probe limit reached ({}); remaining entries skipped",
+                self.max_stat_probes
             ));
         }
     }
@@ -418,6 +587,7 @@ impl<'a> ScanContext<'a> {
             (CustomizationKind::CustomAgent, _) => {
                 self.breakdown.custom_agents += item.estimated_tokens;
             }
+            (CustomizationKind::HookConfig, _) => {}
         }
         self.items.push(item);
     }
@@ -888,10 +1058,11 @@ fn scan_mcp_server_dir(
     dir: &Path,
     depth: usize,
 ) -> bool {
-    if depth > MAX_SCAN_DEPTH {
+    if depth > ctx.max_depth {
         let rel = ctx.rel_display(dir);
         ctx.push_warning(format!(
-            "{rel}: skipped directory exceeding max depth {MAX_SCAN_DEPTH}"
+            "{rel}: skipped directory exceeding max depth {}",
+            ctx.max_depth
         ));
         return true;
     }
@@ -984,10 +1155,11 @@ fn scan_skills_dir(
     source: &str,
     depth: usize,
 ) -> bool {
-    if depth >= MAX_SCAN_DEPTH {
+    if depth >= ctx.max_depth {
         let rel = ctx.rel_display(skills_dir);
         ctx.push_warning(format!(
-            "{rel}: skipped directory exceeding max depth {MAX_SCAN_DEPTH}"
+            "{rel}: skipped directory exceeding max depth {}",
+            ctx.max_depth
         ));
         return true;
     }
@@ -1074,10 +1246,11 @@ fn scan_plugin_rules_dir(
     source: &str,
     depth: usize,
 ) -> bool {
-    if depth > MAX_SCAN_DEPTH {
+    if depth > ctx.max_depth {
         let rel = ctx.rel_display(dir);
         ctx.push_warning(format!(
-            "{rel}: skipped directory exceeding max depth {MAX_SCAN_DEPTH}"
+            "{rel}: skipped directory exceeding max depth {}",
+            ctx.max_depth
         ));
         return true;
     }
@@ -1131,10 +1304,11 @@ fn scan_plugin_agents_dir(
     source: &str,
     depth: usize,
 ) -> bool {
-    if depth > MAX_SCAN_DEPTH {
+    if depth > ctx.max_depth {
         let rel = ctx.rel_display(dir);
         ctx.push_warning(format!(
-            "{rel}: skipped directory exceeding max depth {MAX_SCAN_DEPTH}"
+            "{rel}: skipped directory exceeding max depth {}",
+            ctx.max_depth
         ));
         return true;
     }
@@ -1300,6 +1474,297 @@ fn scan_mcp_config_file(
         register_servers(parsed.top_level, true);
     }
 
+    true
+}
+
+fn is_secret_config_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "env"
+            | "headers"
+            | "args"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "secret"
+            | "password"
+            | "authorization"
+    )
+}
+
+#[derive(Default)]
+struct HooksNodeSafe {
+    safe_key_chars: usize,
+    entry_count: usize,
+}
+
+impl<'de> Deserialize<'de> for HooksNodeSafe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HooksNodeVisitor;
+        impl<'de> Visitor<'de> for HooksNodeVisitor {
+            type Value = HooksNodeSafe;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("hooks JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut acc = HooksNodeSafe::default();
+                while let Some(child) = seq.next_element::<HooksNodeSafe>()? {
+                    acc.safe_key_chars = acc.safe_key_chars.saturating_add(child.safe_key_chars);
+                    acc.entry_count = acc.entry_count.saturating_add(child.entry_count.max(1));
+                }
+                Ok(acc)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut acc = HooksNodeSafe::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if is_secret_config_key(&key) {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    } else {
+                        acc.safe_key_chars = acc.safe_key_chars.saturating_add(key.len());
+                        let child = map.next_value::<HooksNodeSafe>()?;
+                        acc.safe_key_chars =
+                            acc.safe_key_chars.saturating_add(child.safe_key_chars);
+                        acc.entry_count = acc.entry_count.saturating_add(child.entry_count);
+                    }
+                }
+                Ok(acc)
+            }
+        }
+        deserializer.deserialize_any(HooksNodeVisitor)
+    }
+}
+
+#[derive(Default)]
+struct HooksConfigSafe {
+    event_count: usize,
+    safe_key_chars: usize,
+}
+
+impl<'de> Deserialize<'de> for HooksConfigSafe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HooksRootVisitor;
+        impl<'de> Visitor<'de> for HooksRootVisitor {
+            type Value = HooksConfigSafe;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("hooks.json root object")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(Self::Value::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut acc = HooksConfigSafe::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if is_secret_config_key(&key) {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    } else if key == "hooks" {
+                        let inner = map.next_value::<HooksNodeSafe>()?;
+                        acc.safe_key_chars =
+                            acc.safe_key_chars.saturating_add(inner.safe_key_chars);
+                        acc.event_count = acc.event_count.saturating_add(inner.entry_count);
+                    } else {
+                        acc.safe_key_chars = acc.safe_key_chars.saturating_add(key.len());
+                        let child = map.next_value::<HooksNodeSafe>()?;
+                        acc.safe_key_chars =
+                            acc.safe_key_chars.saturating_add(child.safe_key_chars);
+                        if child.entry_count > 0 {
+                            acc.event_count = acc.event_count.saturating_add(child.entry_count);
+                        } else if !key.starts_with('$') {
+                            acc.event_count = acc.event_count.saturating_add(1);
+                        }
+                    }
+                }
+                Ok(acc)
+            }
+        }
+        deserializer.deserialize_any(HooksRootVisitor)
+    }
+}
+
+fn scan_hooks_config_file(ctx: &mut ScanContext<'_>, path: &Path, source: &str) -> bool {
+    let text = match ctx.read_safe_utf8_file(path) {
+        ReadOutcome::Ok(t) => t,
+        ReadOutcome::Cancelled => return false,
+        ReadOutcome::Missing | ReadOutcome::Skipped | ReadOutcome::LimitReached => return true,
+    };
+
+    let parsed = match serde_json::from_str::<HooksConfigSafe>(&text) {
+        Ok(p) => p,
+        Err(err) => {
+            let rel = ctx.rel_display(path);
+            ctx.push_warning(format!(
+                "{rel}: invalid JSON ({})",
+                classify_json_error(&err)
+            ));
+            return true;
+        }
+    };
+
+    let name = if parsed.event_count > 0 {
+        format!("hooks.json ({})", parsed.event_count)
+    } else {
+        "hooks.json".to_string()
+    };
+    let estimated_tokens = (parsed.safe_key_chars as u64).div_ceil(4);
+
+    ctx.push_item(CustomizationItem {
+        kind: CustomizationKind::HookConfig,
+        timing: LoadTiming::Always,
+        name,
+        source: source.to_string(),
+        path: path.to_path_buf(),
+        estimated_tokens,
+    });
+    true
+}
+
+fn is_ignored_project_dir(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules")
+}
+
+fn scan_single_rule_file(ctx: &mut ScanContext<'_>, path: &Path, source: &str) -> bool {
+    let text = match ctx.read_safe_utf8_file(path) {
+        ReadOutcome::Ok(t) => t,
+        ReadOutcome::Cancelled => return false,
+        ReadOutcome::Missing | ReadOutcome::Skipped | ReadOutcome::LimitReached => return true,
+    };
+
+    let (fm_opt, _) = split_frontmatter(&text);
+    let timing = classify_rule_timing(fm_opt.as_ref());
+    let estimated_tokens = est_text_tokens(&text);
+    let name = ctx.rel_display(path);
+
+    ctx.push_item(CustomizationItem {
+        kind: CustomizationKind::RuleFile,
+        timing,
+        name,
+        source: source.to_string(),
+        path: path.to_path_buf(),
+        estimated_tokens,
+    });
+    true
+}
+
+fn scan_project_rules_dir(
+    ctx: &mut ScanContext<'_>,
+    dir: &Path,
+    source: &str,
+    depth: usize,
+) -> bool {
+    if depth > ctx.max_depth {
+        let rel = ctx.rel_display(dir);
+        ctx.push_warning(format!(
+            "{rel}: skipped directory exceeding max depth {}",
+            ctx.max_depth
+        ));
+        return true;
+    }
+    let Some(entries) = ctx.read_dir_sorted(dir) else {
+        return false;
+    };
+    for (entry_name, path, ft) in entries {
+        if ctx.is_cancelled() {
+            return false;
+        }
+        if ctx.hit_any_limit() {
+            break;
+        }
+        if ft.is_dir() {
+            if is_ignored_project_dir(&entry_name) {
+                continue;
+            }
+            if !scan_project_rules_dir(ctx, &path, source, depth + 1) {
+                return false;
+            }
+            continue;
+        }
+        if !ft.is_file() || !has_ascii_extension(&path, "md") {
+            continue;
+        }
+        if !scan_single_rule_file(ctx, &path, source) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_project_nested_agents(ctx: &mut ScanContext<'_>, dir: &Path, depth: usize) -> bool {
+    if depth >= ctx.max_depth {
+        return true;
+    }
+    let Some(entries) = ctx.read_dir_sorted(dir) else {
+        return false;
+    };
+    for (entry_name, path, ft) in entries {
+        if ctx.is_cancelled() {
+            return false;
+        }
+        if ctx.hit_any_limit() {
+            break;
+        }
+        if !ft.is_dir() {
+            continue;
+        }
+        if is_ignored_project_dir(&entry_name) || (depth == 0 && entry_name == ".agent") {
+            continue;
+        }
+        if !ctx.enter_dir(&path) {
+            continue;
+        }
+        let nested_agents = path.join("AGENTS.md");
+        if !scan_single_rule_file(ctx, &nested_agents, "project") {
+            return false;
+        }
+        if !scan_project_nested_agents(ctx, &path, depth + 1) {
+            return false;
+        }
+    }
     true
 }
 

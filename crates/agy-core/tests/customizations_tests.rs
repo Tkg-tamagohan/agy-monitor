@@ -1440,3 +1440,278 @@ fn cust_14_simultaneous_file_and_stat_limits_emit_single_warning() {
         inv.scan_warnings
     );
 }
+
+#[test]
+fn cust_15_global_config_skills_rules_and_hooks_scanned_while_config_json_ignored() {
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let config = gemini.join("config");
+
+    // Global config/rules/
+    write_file(
+        &config.join("rules").join("global_rule.md"),
+        b"---\nalways_apply: true\n---\nAlways applied global rule content.",
+    );
+    // Global config/skills/
+    write_file(
+        &config.join("skills").join("my-skill").join("SKILL.md"),
+        b"---\nname: my-skill\ndescription: Global skill description\n---\nSkill body details here.",
+    );
+    // Global config/hooks.json
+    write_file(
+        &config.join("hooks.json"),
+        br#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "type": "command"}]}}"#,
+    );
+    // Plugin hooks.json
+    write_file(
+        &config
+            .join("plugins")
+            .join("sample-plugin")
+            .join("hooks.json"),
+        br#"{"PostToolUse": [{"type": "command"}]}"#,
+    );
+    // config/config.json MUST NEVER be read (even if malformed JSON!)
+    write_file(
+        &config.join("config.json"),
+        b"{ invalid json that would warn if ever read",
+    );
+
+    let paths = GeminiPaths::from_gemini_dir(&gemini);
+    let inv = scan_customizations(&paths);
+
+    assert!(
+        inv.items.iter().any(|i| {
+            i.kind == CustomizationKind::RuleFile
+                && i.timing == LoadTiming::Always
+                && i.source == "config"
+                && i.name == "global_rule"
+        }),
+        "config/rules/global_rule.md must be scanned"
+    );
+    assert!(
+        inv.items.iter().any(|i| {
+            i.kind == CustomizationKind::SkillIndex
+                && i.timing == LoadTiming::Always
+                && i.source == "config"
+                && i.name == "my-skill"
+        }),
+        "config/skills/my-skill/SKILL.md index must be scanned"
+    );
+    assert!(
+        inv.items.iter().any(|i| {
+            i.kind == CustomizationKind::HookConfig
+                && i.source == "config"
+                && i.name.starts_with("hooks.json")
+        }),
+        "config/hooks.json must be scanned as HookConfig"
+    );
+    assert!(
+        inv.items.iter().any(|i| {
+            i.kind == CustomizationKind::HookConfig
+                && i.source == "plugin:sample-plugin"
+                && i.name.starts_with("hooks.json")
+        }),
+        "config/plugins/sample-plugin/hooks.json must be scanned as HookConfig"
+    );
+    assert!(
+        !inv.scan_warnings.iter().any(|w| w.contains("config.json")),
+        "config/config.json must never be read or warned about: {:?}",
+        inv.scan_warnings
+    );
+}
+
+#[test]
+fn cust_16_hooks_json_secrets_never_appear_in_inventory_or_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let gemini = tmp.path().join(".gemini");
+    let config = gemini.join("config");
+
+    // Build synthetic secret markers dynamically at runtime to avoid static literals.
+    let s_env = ["ENV", "VAL", "ALPHA", "9001"].join("_");
+    let s_hdr = ["HDR", "BEARER", "BETA", "9002"].join("_");
+    let s_arg = ["ARG", "FLAG", "GAMMA", "9003"].join("_");
+    let s_tok = ["TOK", "SECRET", "DELTA", "9004"].join("_");
+    let s_api = ["API", "KEY", "EPSILON", "9005"].join("_");
+    let s_sec = ["SEC", "VALUE", "ZETA", "9006"].join("_");
+    let s_pwd = ["PWD", "PASS", "ETA", "9007"].join("_");
+    let s_auth = ["AUTH", "CRED", "THETA", "9008"].join("_");
+    let s_bad = ["BROKEN", "HOOK", "IOTA", "9009"].join("_");
+
+    let valid_hooks = format!(
+        r#"{{
+            "hooks": {{
+                "PreToolUse": [
+                    {{
+                        "env": {{"MY_SECRET": "{s_env}"}},
+                        "headers": {{"X-Key": "{s_hdr}"}},
+                        "args": ["--secret={s_arg}"],
+                        "token": "{s_tok}",
+                        "apiKey": "{s_api}",
+                        "secret": "{s_sec}",
+                        "password": "{s_pwd}",
+                        "authorization": "{s_auth}"
+                    }}
+                ]
+            }}
+        }}"#
+    );
+    write_file(&config.join("hooks.json"), valid_hooks.as_bytes());
+
+    let malformed_plugin_hooks = format!(r#"{{"token": "{s_bad}", broken"#);
+    write_file(
+        &config.join("plugins").join("bad-hook").join("hooks.json"),
+        malformed_plugin_hooks.as_bytes(),
+    );
+
+    let paths = GeminiPaths::from_gemini_dir(&gemini);
+    let inv = scan_customizations(&paths);
+
+    let serialized_debug = format!("{inv:?}");
+    for secret in [
+        &s_env, &s_hdr, &s_arg, &s_tok, &s_api, &s_sec, &s_pwd, &s_auth, &s_bad,
+    ] {
+        assert!(
+            !serialized_debug.contains(secret),
+            "secret marker {secret} leaked into inventory or warnings: {serialized_debug}"
+        );
+    }
+    assert!(
+        inv.scan_warnings
+            .iter()
+            .any(|w| w.contains("bad-hook/hooks.json") && w.contains("invalid JSON")),
+        "malformed plugin hooks.json should emit safe invalid JSON warning: {:?}",
+        inv.scan_warnings
+    );
+}
+
+#[test]
+fn cust_17_project_scan_targets_exclusions_and_depth_limit() {
+    use agy_core::customizations::{
+        MAX_PROJECT_SCAN_DEPTH, scan_project_customizations_cancellable,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("my-repo");
+
+    // Included targets
+    write_file(&project.join("AGENTS.md"), b"# Root project instructions");
+    write_file(
+        &project.join(".agent").join("workflows").join("deploy.md"),
+        b"Deploy workflow steps",
+    );
+    write_file(
+        &project.join(".agent").join("rules").join("style.md"),
+        b"Style rule",
+    );
+    write_file(
+        &project
+            .join(".agent")
+            .join("skills")
+            .join("proj-skill")
+            .join("SKILL.md"),
+        b"---\nname: proj-skill\ndescription: Project skill\n---\nBody",
+    );
+    write_file(
+        &project.join(".agent").join("hooks.json"),
+        br#"{"PreToolUse": [{"type": "command"}]}"#,
+    );
+    write_file(
+        &project.join("crates").join("sub").join("AGENTS.md"),
+        b"# Nested AGENTS within depth limit",
+    );
+
+    // Excluded directories (.git, target, node_modules)
+    write_file(&project.join(".git").join("AGENTS.md"), b"git ignored");
+    write_file(&project.join("target").join("AGENTS.md"), b"target ignored");
+    write_file(
+        &project.join("node_modules").join("pkg").join("AGENTS.md"),
+        b"node_modules ignored",
+    );
+
+    // Exceeding MAX_PROJECT_SCAN_DEPTH (depth 5 > 4)
+    let mut deep = project.clone();
+    for i in 0..=MAX_PROJECT_SCAN_DEPTH {
+        deep = deep.join(format!("d{i}"));
+    }
+    write_file(&deep.join("AGENTS.md"), b"too deep");
+
+    let cancel = AtomicBool::new(false);
+    let inv = scan_project_customizations_cancellable(&project, &cancel).unwrap();
+
+    assert!(inv.items.iter().any(|i| i.name == "AGENTS.md"));
+    assert!(
+        inv.items
+            .iter()
+            .any(|i| i.name == ".agent/workflows/deploy.md")
+    );
+    assert!(inv.items.iter().any(|i| i.name == ".agent/rules/style.md"));
+    assert!(
+        inv.items
+            .iter()
+            .any(|i| i.kind == CustomizationKind::SkillIndex && i.name == "proj-skill")
+    );
+    assert!(
+        inv.items
+            .iter()
+            .any(|i| i.kind == CustomizationKind::HookConfig && i.source == "project:.agent")
+    );
+    assert!(inv.items.iter().any(|i| i.name == "crates/sub/AGENTS.md"));
+
+    // Verify exclusions
+    assert!(!inv.items.iter().any(|i| i.name.contains(".git")));
+    assert!(!inv.items.iter().any(|i| i.name.contains("target")));
+    assert!(!inv.items.iter().any(|i| i.name.contains("node_modules")));
+    assert!(!inv.items.iter().any(|i| i.name.contains("d4")));
+}
+
+#[test]
+fn cust_18_project_scan_file_limit_and_workspace_key_resolution() {
+    use agy_core::customizations::{
+        MAX_PROJECT_SCAN_FILES, resolve_project_root_from_workspace_keys,
+        scan_project_customizations_cancellable,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("huge-project");
+    let rules_dir = project.join(".agent").join("rules");
+
+    // Create MAX_PROJECT_SCAN_FILES + 25 files to trigger independent project limit.
+    for i in 0..(MAX_PROJECT_SCAN_FILES + 25) {
+        write_file(
+            &rules_dir.join(format!("rule_{i:04}.md")),
+            b"project rule content",
+        );
+    }
+
+    let cancel = AtomicBool::new(false);
+    let inv = scan_project_customizations_cancellable(&project, &cancel).unwrap();
+
+    assert!(inv.items.len() <= MAX_PROJECT_SCAN_FILES);
+    assert_eq!(
+        inv.scan_warnings.len(),
+        1,
+        "project scan must emit at most one limit warning: {:?}",
+        inv.scan_warnings
+    );
+    assert!(
+        inv.scan_warnings[0].contains(&format!(
+            "scan file limit reached ({MAX_PROJECT_SCAN_FILES})"
+        )),
+        "expected project file limit warning, got: {:?}",
+        inv.scan_warnings
+    );
+
+    // Workspace key resolution: skips missing paths and picks first existing directory.
+    let missing = tmp.path().join("does-not-exist");
+    let resolved = resolve_project_root_from_workspace_keys(&[
+        "".to_string(),
+        missing.to_string_lossy().to_string(),
+        project.to_string_lossy().to_string(),
+    ]);
+    assert_eq!(resolved, Some(project));
+
+    // Missing project root returns empty inventory with guidance warning.
+    let missing_inv = scan_project_customizations_cancellable(&missing, &cancel).unwrap();
+    assert!(missing_inv.items.is_empty());
+    assert!(!missing_inv.scan_warnings.is_empty());
+}
